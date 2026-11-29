@@ -2190,7 +2190,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.moved(cx))
                     .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                     .log_err();
             }
@@ -3122,6 +3122,24 @@ impl Window {
 
         self.refresh();
 
+        self.bounds_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+    }
+
+    /// Notify the window that it moved on screen. A move that keeps the size and scale factor
+    /// only notifies the bounds observers; one that changed either is handled as a resize.
+    ///
+    /// CDXC:PlatformSupport 2026-11-29 WHY:
+    /// On Windows a window drag runs on the UI thread, so every frame drawn while the window moves delays its next step. Handling each move as a resize called `refresh`, which turns off every cached view, retained layer and layout splice, so each step of a drag rebuilt the whole window (sidebar, chat, terminals) and the window trailed the mouse in jumps (Windows 11, 120Hz, 175%). Nothing a window draws depends on where it is on screen, so a plain move draws nothing; a view that does depend on it asks for a redraw from its own `observe_window_bounds`.
+    fn moved(&mut self, cx: &mut App) {
+        if self.platform_window.scale_factor() != self.scale_factor
+            || self.platform_window.content_size() != self.viewport_size
+        {
+            self.bounds_changed(cx);
+            return;
+        }
+        self.mouse_position = self.platform_window.mouse_position();
         self.bounds_observers
             .clone()
             .retain(|callback| callback(self, cx));
