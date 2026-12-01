@@ -496,6 +496,7 @@ impl DirectWriteState {
             let text_wide = &*self.layout_line_scratch;
 
             let mut utf8_offset = 0usize;
+            let mut raw_utf8_end = 0usize;
             let mut utf16_offset = 0u32;
             let text_layout = {
                 let first_run = &font_runs[0];
@@ -523,8 +524,12 @@ impl DirectWriteState {
                     f32::INFINITY,
                     f32::INFINITY,
                 )?;
-                let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
-                utf8_offset += first_run.len;
+                raw_utf8_end = raw_utf8_end
+                    .saturating_add(first_run.len)
+                    .min(text.len());
+                let run_end = text.ceil_char_boundary(raw_utf8_end).max(utf8_offset);
+                let current_text = &text[utf8_offset..run_end];
+                utf8_offset = run_end;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
@@ -548,8 +553,10 @@ impl DirectWriteState {
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
                 let font_info = &self.fonts[run.font_id.0];
-                let current_text = &text[utf8_offset..(utf8_offset + run.len)];
-                utf8_offset += run.len;
+                raw_utf8_end = raw_utf8_end.saturating_add(run.len).min(text.len());
+                let run_end = text.ceil_char_boundary(raw_utf8_end).max(utf8_offset);
+                let current_text = &text[utf8_offset..run_end];
+                utf8_offset = run_end;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
 
                 let collection = &font_info.font_collection;

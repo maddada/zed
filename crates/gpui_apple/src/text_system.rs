@@ -558,16 +558,19 @@ impl AppleTextSystemState {
         let mut max_descent = 0.0f32;
 
         {
-            let mut text = text;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
             // different fonts that fall back to the same one, so every other run that inserts
             // text is set a hair larger to keep ligatures from forming across them. The first
             // run keeps its exact size: SF tracks by its exact point size, and a nudged size
             // draws wider or narrower than AppKit sets the same text.
             let mut break_ligature = false;
+            let mut cursor = 0usize;
+            let mut raw_end = 0usize;
             for run in font_runs {
-                let text_run;
-                (text_run, text) = text.split_at(run.len);
+                raw_end = raw_end.saturating_add(run.len).min(text.len());
+                let end = text.ceil_char_boundary(raw_end).max(cursor);
+                let text_run = &text[cursor..end];
+                cursor = end;
 
                 let utf16_start = string.char_len(); // insert at end of string
                 // note: replace_str may silently ignore codepoints it dislikes (e.g., BOM at start of string)
