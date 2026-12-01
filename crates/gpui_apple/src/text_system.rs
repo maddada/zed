@@ -569,6 +569,9 @@ impl AppleTextSystemState {
             for run in font_runs {
                 raw_end = raw_end.saturating_add(run.len).min(text.len());
                 let end = text.ceil_char_boundary(raw_end).max(cursor);
+                if end == cursor && !text.is_empty() {
+                    continue;
+                }
                 let text_run = &text[cursor..end];
                 cursor = end;
 

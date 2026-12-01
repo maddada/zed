@@ -552,9 +552,12 @@ impl DirectWriteState {
             };
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
-                let font_info = &self.fonts[run.font_id.0];
                 raw_utf8_end = raw_utf8_end.saturating_add(run.len).min(text.len());
                 let run_end = text.ceil_char_boundary(raw_utf8_end).max(utf8_offset);
+                if run_end == utf8_offset {
+                    continue;
+                }
+                let font_info = &self.fonts[run.font_id.0];
                 let current_text = &text[utf8_offset..run_end];
                 utf8_offset = run_end;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
