@@ -80,7 +80,8 @@ impl FrostedBackdrops {
         self.active()
     }
 
-    /// Lays the blur windows over their rects, right under `host`, shown while it is.
+    /// Lays the blur windows over their rects, right under `host`, shown while it is (and not
+    /// cloaked, as a new host is until its first frame is on screen).
     pub(crate) fn sync(&self, host: HWND, scale: f32) {
         let windows = self.windows.borrow();
         if windows.is_empty() {
@@ -88,7 +89,9 @@ impl FrostedBackdrops {
         }
         let mut origin = POINT::default();
         unsafe { ClientToScreen(host, &mut origin) }.ok().log_err();
-        let visibility = if unsafe { IsWindowVisible(host) }.as_bool() {
+        let visibility = if unsafe { IsWindowVisible(host) }.as_bool()
+            && !crate::first_frame::is_cloaked(host)
+        {
             SWP_SHOWWINDOW
         } else {
             SWP_HIDEWINDOW

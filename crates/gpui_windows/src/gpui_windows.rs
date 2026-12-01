@@ -14,6 +14,7 @@ mod display;
 mod events;
 mod fast;
 mod file_dialog;
+mod first_frame;
 mod frosted_backdrop;
 mod keyboard;
 mod platform;

@@ -163,6 +163,8 @@ pub struct WindowsWindowState {
     pub mouse_position: Cell<Point<Pixels>>,
     /// Ghostex: the blur windows under a frosted surface's rounded rects.
     pub(crate) frosted_backdrops: FrostedBackdrops,
+    /// Ghostex: keeps the window cloaked until its first frame is on screen.
+    pub(crate) first_frame: crate::first_frame::FirstFrame,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -271,6 +273,7 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
             frosted_backdrops: FrostedBackdrops::default(),
+            first_frame: Default::default(),
         })
     }
 
@@ -683,6 +686,8 @@ impl WindowsWindow {
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
+        // Before anything shows it: DWM draws nothing of it until its first frame is ready.
+        this.state.first_frame.cloak(hwnd);
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
         this.state.border_offset.update(hwnd)?;
@@ -1317,11 +1322,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
+        let mut renderer = self.state.renderer.borrow_mut();
+        let presents = !renderer.skip_draws && crate::fast::device_recovery::can_draw(&renderer);
+        let drawn = renderer
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .is_some();
+        self.state
+            .first_frame
+            .drawn(self.0.hwnd, &renderer, presents, drawn);
+        drop(renderer);
         crate::fast::frame_schedule::schedule_frame(self);
     }
 
