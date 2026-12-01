@@ -124,7 +124,35 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
         log_unsupported_clipboard_formats();
         return None;
     }
+    keep_picture_or_files(&mut entries);
     Some(ClipboardItem { entries })
+}
+
+/// CDXC:Clipboard 2026-12-01 WHY: issue #968. The Windows 11 Snipping Tool (and other screenshot
+/// tools and browsers) copies one picture twice: as a bitmap and as a CF_HDROP file list naming its
+/// own temp file (`…\TempState\ScreenClip\{GUID}.png`). Reading both made one paste two
+/// attachments in the chat (the picture saved in Ghostex's folder, plus a link to the tool's temp
+/// file, which it deletes later), and the terminal pasted the temp link. A paste is now a picture
+/// or files, never both, as on macOS: a file list that is a single picture file is that same
+/// picture, so the bitmap stays and Ghostex saves its own copy; any other file list (several
+/// files, or a document with an icon bitmap) is a real file copy and the bitmap goes.
+fn keep_picture_or_files(entries: &mut Vec<ClipboardEntry>) {
+    let image = entries
+        .iter()
+        .position(|entry| matches!(entry, ClipboardEntry::Image(_)));
+    let files = entries
+        .iter()
+        .position(|entry| matches!(entry, ClipboardEntry::ExternalPaths(_)));
+    let (Some(image), Some(files)) = (image, files) else {
+        return;
+    };
+    let one_picture_file = match &entries[files] {
+        ClipboardEntry::ExternalPaths(paths) => {
+            matches!(paths.paths(), [path] if image::ImageFormat::from_path(path).is_ok())
+        }
+        _ => false,
+    };
+    entries.remove(if one_picture_file { files } else { image });
 }
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
