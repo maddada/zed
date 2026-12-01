@@ -95,12 +95,17 @@ struct PortalState {
 /// Forwarded to by `WindowsWindow::draw_composed`.
 pub(crate) fn draw_composed(window: &WindowsWindow, scene: ComposedScene<'_>) {
     let background_appearance = window.state.background_appearance.get();
-    draw(
-        &mut window.state.renderer.borrow_mut(),
-        scene,
-        background_appearance,
-    )
-    .log_err();
+    let mut renderer = window.state.renderer.borrow_mut();
+    let presents = !renderer.skip_draws && crate::fast::device_recovery::can_draw(&renderer);
+    let drawn = draw(&mut renderer, scene, background_appearance)
+        .log_err()
+        .is_some();
+    window.state.first_frame.drawn(
+        gpui::PlatformWindow::get_raw_handle(window),
+        &renderer,
+        presents,
+        drawn,
+    );
 }
 
 /// Forwarded to by `WindowsWindow::enable_window_composition`.

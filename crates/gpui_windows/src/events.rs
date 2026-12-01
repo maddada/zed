@@ -1516,6 +1516,26 @@ impl WindowsWindowInner {
         None
     }
 
+    /// Ghostex: uncloaks a new window once the GPU has drawn its first frame
+    /// (`first_frame.rs`), asking for another paint while it waits, and shows the blur windows
+    /// of a frosted surface with it.
+    fn reveal_first_frame(&self, handle: HWND) {
+        if !self.state.first_frame.is_cloaked() {
+            return;
+        }
+        let waiting = self
+            .state
+            .first_frame
+            .poll(handle, &self.state.renderer.borrow());
+        if waiting {
+            self.state.fast_frame_request.request();
+        } else {
+            self.state
+                .frosted_backdrops
+                .sync(handle, self.state.scale_factor.get());
+        }
+    }
+
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
@@ -1528,6 +1548,7 @@ impl WindowsWindowInner {
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
         crate::fast::frame_schedule::validate_current_paint(handle);
+        self.reveal_first_frame(handle);
         crate::fast::device_recovery::retry_resize(self);
         #[cfg(test)]
         crate::fast::native_tests::paint_started(handle);
