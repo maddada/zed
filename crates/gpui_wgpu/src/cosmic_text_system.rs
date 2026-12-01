@@ -697,9 +697,14 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
-        let mut offs = 0;
+        let mut offs = 0usize;
+        let mut raw_end = 0usize;
         for run in font_runs {
-            let run_end = offs + run.len;
+            raw_end = raw_end.saturating_add(run.len).min(text.len());
+            let run_end = text.ceil_char_boundary(raw_end).max(offs);
+            if run_end == offs {
+                continue;
+            }
 
             let Some(properties) = self.font_match_properties(run.font_id) else {
                 offs = run_end;
@@ -728,7 +733,7 @@ impl CosmicTextSystemState {
                 compute_run_spans(
                     text,
                     offs,
-                    run.len,
+                    run_end - offs,
                     run.font_id,
                     &properties.fallback_chain,
                     &covers,
@@ -1058,7 +1063,9 @@ fn compute_run_spans(
     covers: &impl Fn(FontId, char) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
-    let run_end = run_offset + run_len;
+    let raw_end = run_offset.saturating_add(run_len).min(text.len());
+    let run_offset = text.ceil_char_boundary(run_offset.min(text.len()));
+    let run_end = text.ceil_char_boundary(raw_end).max(run_offset);
     if run_end <= run_offset {
         return spans;
     }
