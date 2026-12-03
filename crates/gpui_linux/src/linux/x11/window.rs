@@ -1121,6 +1121,9 @@ impl X11WindowStatePtr {
             state.app_frame_restores += 1;
             frame
         };
+        if self.return_to_owner_workspace_on_hyprland(frame) {
+            return true;
+        }
         check_reply(
             || "X11 ConfigureWindow restoring the app's frame failed.",
             self.xcb.configure_window(
@@ -1135,6 +1138,66 @@ impl X11WindowStatePtr {
         .log_err();
         xcb_flush(&self.xcb);
         true
+    }
+
+    /// When Hyprland mapped a window the app placed over its owner on another workspace than the
+    /// owner's, moves it to the owner's workspace through Hyprland, which puts it back where the
+    /// app placed it, and says so; `restore_app_frame` must not move it with ConfigureWindow then.
+    ///
+    /// CDXC:PlatformSupport 2026-12-03 WHY:
+    /// Issue #1051 (Hyprland 0.56, XWayland, a scale 1 and a scale 2 monitor): Settings never opened. Hyprland maps a new X11 window on its focused monitor (the one under the pointer, which may not be the one Ghostex is on) and moves a window whose frame lies on another monitor onto that one, at the same offset from the monitor's corner (`CWindowTarget::desiredGeometry`). Putting the app's frame back with ConfigureWindow then sent it off every screen: Hyprland reads a floating X11 window's configure request against the monitor the window is on now (`CWindow::xwaylandPositionToReal`), and XWayland lays the monitors out side by side in X pixels, so a frame on the other monitor came out past that monitor's edge (Settings at X 7975, over a Ghostex window on the scale 1 monitor, read against the scale 2 monitor at logical x 3440 came out at x 7427, beyond its right edge at 6512). Moving the window to its owner's workspace, Hyprland's own move, keeps that offset on the owner's monitor (`moveWindowToWorkspace`), which undoes the map's move exactly; the window follows the move when it has the keyboard, so typing still reaches it, and Hyprland then places the pointer on it unless `cursor:no_warps` is set. Only a window whose frame was placed over its owner moves: a Live page left on another display keeps the plain restore.
+    #[cfg(target_os = "linux")]
+    fn return_to_owner_workspace_on_hyprland(&self, frame: Bounds<i32>) -> bool {
+        if !app_frame_needs_holding_on_hyprland() {
+            return false;
+        }
+        let (title, owner_address, owner_title) = {
+            let state = self.state.borrow();
+            let Some(owner) = state.explicit_owner.as_ref() else {
+                return false;
+            };
+            let owner = owner.state.borrow();
+            let owner_frame = owner.bounds.scale(owner.scale_factor);
+            let center = Point {
+                x: ScaledPixels(frame.origin.x as f32 + frame.size.width as f32 / 2.0),
+                y: ScaledPixels(frame.origin.y as f32 + frame.size.height as f32 / 2.0),
+            };
+            if !owner_frame.contains(&center) || state.glass.title.is_empty() {
+                return false;
+            }
+            let owner_address = owner.hyprland.address.borrow().clone();
+            (
+                state.glass.title.clone(),
+                owner_address,
+                owner.glass.title.clone(),
+            )
+        };
+        let Some(clients) = hyprland_clients_of_this_process() else {
+            return false;
+        };
+        let most_recent = |title: &str, except: Option<&str>| {
+            clients
+                .iter()
+                .filter(|client| client.title == title && Some(client.address.as_str()) != except)
+                .min_by_key(|client| client.focus_history)
+        };
+        // The owner's address is learnt while it is Hyprland's active window (`hyprland_maximized`).
+        let owner = owner_address
+            .and_then(|address| clients.iter().find(|client| client.address == address))
+            .or_else(|| most_recent(&owner_title, None));
+        let Some(owner) = owner else {
+            return false;
+        };
+        let Some(window) = most_recent(&title, Some(&owner.address)) else {
+            return false;
+        };
+        if window.workspace_id == owner.workspace_id {
+            return false;
+        }
+        let Some(workspace) = owner.workspace_selector() else {
+            return false;
+        };
+        move_hyprland_window_to_workspace(&window.address, &workspace, window.focus_history == 0)
     }
 
     #[cfg(target_os = "linux")]
@@ -1363,6 +1426,97 @@ fn hyprland_window_maximized(address: &str) -> Option<bool> {
         client.get("address").and_then(serde_json::Value::as_str) == Some(address)
     })?;
     Some(window.get("fullscreen")?.as_i64()? == 1)
+}
+
+/// One of this process's windows as Hyprland lists it (`j/clients`).
+#[cfg(target_os = "linux")]
+struct HyprlandClient {
+    address: String,
+    title: String,
+    workspace_id: i64,
+    workspace_name: String,
+    /// 0 for the window with the keyboard, higher the longer ago it had it.
+    focus_history: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl HyprlandClient {
+    /// The window's workspace as a dispatch names it: its id, or the name of a special or named
+    /// workspace; `None` for a name a dispatch can't carry.
+    fn workspace_selector(&self) -> Option<String> {
+        if self.workspace_id > 0 {
+            return Some(self.workspace_id.to_string());
+        }
+        if self.workspace_name.is_empty()
+            || self
+                .workspace_name
+                .contains(|character: char| matches!(character, '"' | '\\' | '\n'))
+        {
+            return None;
+        }
+        Some(if self.workspace_name.starts_with("special:") {
+            self.workspace_name.clone()
+        } else {
+            format!("name:{}", self.workspace_name)
+        })
+    }
+}
+
+/// This process's windows as Hyprland lists them; `None` when Hyprland doesn't answer.
+#[cfg(target_os = "linux")]
+fn hyprland_clients_of_this_process() -> Option<Vec<HyprlandClient>> {
+    let clients: serde_json::Value = serde_json::from_str(&hyprland_request("j/clients")?).ok()?;
+    let pid = u64::from(std::process::id());
+    Some(
+        clients
+            .as_array()?
+            .iter()
+            .filter_map(|client| {
+                if client.get("pid")?.as_u64()? != pid {
+                    return None;
+                }
+                let workspace = client.get("workspace")?;
+                Some(HyprlandClient {
+                    address: client.get("address")?.as_str()?.to_string(),
+                    title: client.get("title")?.as_str()?.to_string(),
+                    workspace_id: workspace.get("id")?.as_i64()?,
+                    workspace_name: workspace
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    // -1 for a window that never had the keyboard.
+                    focus_history: client
+                        .get("focusHistoryID")
+                        .and_then(serde_json::Value::as_i64)
+                        .filter(|id| *id >= 0)
+                        .unwrap_or(i64::MAX),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Moves the window at `address` to `workspace` (a dispatch's workspace selector), following it
+/// when `follow`, in Hyprland's Lua dispatch (0.56 and later) or the older one; answers whether
+/// Hyprland did it.
+#[cfg(target_os = "linux")]
+fn move_hyprland_window_to_workspace(address: &str, workspace: &str, follow: bool) -> bool {
+    let lua = format!(
+        r#"dispatch hl.dsp.window.move({{ workspace = "{workspace}", follow = {follow}, window = "address:{address}" }})"#
+    );
+    if hyprland_request(&lua).is_some_and(|answer| answer.trim() == "ok") {
+        return true;
+    }
+    let dispatcher = if follow {
+        "movetoworkspace"
+    } else {
+        "movetoworkspacesilent"
+    };
+    hyprland_request(&format!(
+        "dispatch {dispatcher} {workspace},address:{address}"
+    ))
+    .is_some_and(|answer| answer.trim() == "ok")
 }
 
 /// Moves the window to `to` in Hyprland's logical coordinates, in its Lua dispatch (0.56 and
