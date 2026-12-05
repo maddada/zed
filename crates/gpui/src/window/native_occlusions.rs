@@ -3,11 +3,66 @@
 //! during prepaint, and overlays that must stay readable, tooltips first of all, lay themselves
 //! out around the recorded regions instead of only around the window's edges.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
-use crate::{Bounds, Pixels, Point, Size, point, px, size};
+use crate::{App, Bounds, Global, Pixels, Point, Size, point, px, size};
 
 use super::Window;
+
+/// The narrowest room between native views an overlay wraps into; on a narrower row it covers
+/// them instead, when the app can ([`NativeViewCover`]).
+const MIN_WRAP_ROOM: Pixels = px(120.);
+
+/// Ghostex: lets an overlay drawn inside the window (a tooltip) paint over the native child views
+/// (embedded web pages) it would otherwise have to fit between. The app installs it once; the
+/// overlay calls it from prepaint, after every view has recorded its region and before anything
+/// paints, with its window bounds on each frame it covers one, and the app steps the covered
+/// views aside for that frame (the desktop shows each page's latest picture instead).
+///
+/// CDXC:Tooltips 2026-12-05 WHY: with the sidebar collapsed beside a web page, the rail's
+/// tooltips came out one letter a line (Linux, the user's screenshot): an in-window tooltip
+/// wrapped into the room between native views on its row, which there is the rail's own width.
+/// On a row too narrow to read in, a tooltip (gpui's own and gpui-component's managed one) now
+/// keeps its placement and covers the page, as every other piece drawn over a page does
+/// (CDXC:CefRuntime 2026-11-29 in the desktop's `element/page_cover.rs`); a row with readable
+/// room still wraps into it and dodges the views.
+#[derive(Clone)]
+pub struct NativeViewCover(Rc<dyn Fn(Bounds<Pixels>, &mut Window)>);
+
+impl Global for NativeViewCover {}
+
+impl NativeViewCover {
+    /// A hook that marks `bounds` (window coordinates) as drawn over the native views under it.
+    pub fn new(cover: impl Fn(Bounds<Pixels>, &mut Window) + 'static) -> Self {
+        Self(Rc::new(cover))
+    }
+
+    /// Installs this hook for the whole application.
+    pub fn install(self, cx: &mut App) {
+        cx.set_global(self);
+    }
+
+    /// The installed hook, when an overlay with only `room` across its row (between native views)
+    /// should cover them instead of wrapping into that room.
+    pub fn for_room(room: Pixels, cx: &App) -> Option<Self> {
+        if room < MIN_WRAP_ROOM {
+            cx.try_global::<Self>().cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Covers the native views `bounds` overlaps this frame, if any.
+    pub fn cover_overlapped(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        if window
+            .native_occlusions()
+            .iter()
+            .any(|region| region.intersects(&bounds))
+        {
+            (self.0)(bounds, window);
+        }
+    }
+}
 
 /// How far above and below an anchor a region still counts as sitting on the anchor's row. A
 /// tooltip opens next to its anchor, so a region this close is one it could run into.
