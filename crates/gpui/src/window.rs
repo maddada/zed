@@ -71,7 +71,9 @@ mod native_occlusions;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
-pub use native_occlusions::{native_occlusion_row_gap, nudge_out_of_native_occlusions};
+pub use native_occlusions::{
+    NativeViewCover, native_occlusion_row_gap, nudge_out_of_native_occlusions,
+};
 
 use self::a11y::A11y;
 use self::a11y::ROOT_NODE_ID;
@@ -4420,17 +4422,23 @@ impl Window {
             } else {
                 window_bounds.right()
             };
+            // A row too narrow to read in covers the native views instead (CDXC:Tooltips
+            // 2026-12-05 on `NativeViewCover`): the tooltip keeps the whole window.
+            let mut cover = None;
             if !occlusions.is_empty() {
                 let gap = native_occlusion_row_gap(
                     Bounds::new(mouse_position, size(px(1.), px(1.))),
                     &occlusions,
                     window_bounds.size,
                 );
-                left_limit = gap.start;
-                right_limit = gap.end;
-                let room = right_limit - left_limit - px(2.);
-                if room > Pixels::ZERO {
-                    element = div().flex().max_w(room).child(element).into_any_element();
+                let room = gap.end - gap.start - px(2.);
+                cover = NativeViewCover::for_room(room, cx);
+                if cover.is_none() {
+                    left_limit = gap.start;
+                    right_limit = gap.end;
+                    if room > Pixels::ZERO {
+                        element = div().flex().max_w(room).child(element).into_any_element();
+                    }
                 }
             }
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
@@ -4462,7 +4470,7 @@ impl Window {
                 }
             }
 
-            if !occlusions.is_empty() {
+            if !occlusions.is_empty() && cover.is_none() {
                 tooltip_bounds =
                     nudge_out_of_native_occlusions(tooltip_bounds, &occlusions, window_bounds);
             }
@@ -4474,6 +4482,9 @@ impl Window {
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
             if !is_visible {
                 continue;
+            }
+            if let Some(cover) = cover {
+                cover.cover_overlapped(tooltip_bounds, self);
             }
 
             if self.tooltip_presenter.is_some() {
