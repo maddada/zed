@@ -33,7 +33,7 @@ use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    select_backends,
 };
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
@@ -367,17 +367,17 @@ impl LinuxPlatform {
             .borrow_mut()
             .take()
             .unwrap_or_default();
-        let backend = match &request {
+        let backends = match &request {
             WindowingRequest::Headless => None,
             WindowingRequest::Windowed(environment) => {
-                select_backend(self.allowed_modes, environment)
-                    .map(|backend| (backend, environment))
+                let backends = select_backends(self.allowed_modes, environment);
+                (!backends.is_empty()).then_some((backends, environment))
             }
         };
-        match backend {
-            Some((backend, environment)) => {
+        match backends {
+            Some((backends, environment)) => {
                 let connection = self
-                    .connect(backend, environment, startup)
+                    .connect_windowed(&backends, environment, startup)
                     .unwrap_or_else(|error| panic!("{error:#}"));
                 self.replace_connection(connection);
             }
@@ -391,6 +391,49 @@ impl LinuxPlatform {
 
     fn with_common<R>(&self, function: impl FnOnce(&mut LinuxCommon) -> R) -> R {
         function(&mut self.common.borrow_mut())
+    }
+
+    /// Tries each candidate display server in preference order (Wayland, then X11), falling back
+    /// to X11 if Wayland fails to connect.
+    fn connect_windowed(
+        &self,
+        backends: &[Backend],
+        environment: &GraphicalEnvironment,
+        mut startup: StartupEnvironment,
+    ) -> anyhow::Result<DisplayConnection> {
+        let mut errors = Vec::new();
+        for (index, &backend) in backends.iter().enumerate() {
+            let backend_startup = if index == 0 {
+                std::mem::take(&mut startup)
+            } else {
+                StartupEnvironment::default()
+            };
+            match self.connect(backend, environment, backend_startup) {
+                Ok(connection) => return Ok(connection),
+                Err(error) => {
+                    if index + 1 < backends.len() {
+                        log::warn!(
+                            "failed to connect to display server, trying fallback: {error:#}"
+                        );
+                    }
+                    errors.push(error);
+                }
+            }
+        }
+        match errors.len() {
+            0 => Err(anyhow!(
+                "the environment names no allowed Wayland or X11 display server"
+            )),
+            1 => Err(errors.remove(0)),
+            _ => {
+                let combined = errors
+                    .into_iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(anyhow!("{combined}"))
+            }
+        }
     }
 
     /// Connects to the display server `backend` in `environment`.
@@ -488,12 +531,15 @@ impl LinuxPlatform {
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
-                    select_backend(self.allowed_modes, &environment)
-                        .context("the environment names no allowed Wayland or X11 display server")
-                        .and_then(|backend| {
-                            self.connect(backend, &environment, StartupEnvironment::default())
-                        })
-                        .map(|connection| self.replace_connection(connection))
+                    let backends = select_backends(self.allowed_modes, &environment);
+                    if backends.is_empty() {
+                        Err(anyhow!(
+                            "the environment names no allowed Wayland or X11 display server"
+                        ))
+                    } else {
+                        self.connect_windowed(&backends, &environment, StartupEnvironment::default())
+                            .map(|connection| self.replace_connection(connection))
+                    }
                 }
             }
         };
@@ -531,7 +577,7 @@ impl LinuxPlatform {
                 )));
             }
             WindowingRequest::Windowed(environment) => {
-                if select_backend(self.allowed_modes, environment).is_none() {
+                if select_backends(self.allowed_modes, environment).is_empty() {
                     return Task::ready(Err(anyhow!(
                         "the environment names no display server that {:?} allows",
                         self.allowed_modes
