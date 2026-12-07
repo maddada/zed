@@ -106,6 +106,24 @@ pub(crate) fn pointer_position(
         })
 }
 
+/// Translate surface-local coordinates into the window coordinate space without
+/// changing the pointer's focused surface.
+pub(crate) fn surface_position(
+    state: &WaylandClientState,
+    surface: &ObjectId,
+    position: Point<Pixels>,
+) -> Point<Pixels> {
+    state
+        .fast_composition_input_surfaces
+        .surfaces
+        .get(surface)
+        .and_then(|surface| surface.native.as_ref()?.upgrade())
+        .map_or(position, |native| {
+            let native = native.borrow();
+            position + native.bounds.to_pixels(native.scale.get()).origin
+        })
+}
+
 /// Forgets the input surfaces of a window that closed.
 pub(crate) fn forget_input_surfaces(
     state: &mut WaylandClientState,

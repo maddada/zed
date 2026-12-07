@@ -62,8 +62,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    RequestFrameOptions, ScrollDelta, Size, TouchEvent, TouchId, TouchPhase, WindowButtonLayout,
+    WindowParams, WindowVisibility, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -179,6 +179,60 @@ struct ScrollAxisState {
     scroll_value: Option<f32>,
 }
 
+#[derive(Default)]
+struct X11TouchState {
+    next_id: u64,
+    active: HashMap<(xinput::DeviceId, u32), ActiveX11Touch>,
+}
+
+struct ActiveX11Touch {
+    touch_id: TouchId,
+    window_id: xproto::Window,
+    window: X11WindowStatePtr,
+    last_position: Point<Pixels>,
+}
+
+impl X11TouchState {
+    fn start(
+        &mut self,
+        key: (xinput::DeviceId, u32),
+        window_id: xproto::Window,
+        window: X11WindowStatePtr,
+        position: Point<Pixels>,
+    ) -> (TouchId, Option<(X11WindowStatePtr, TouchEvent)>) {
+        let stale = self.active.remove(&key).map(|contact| {
+            (
+                contact.window,
+                TouchEvent {
+                    id: contact.touch_id,
+                    phase: TouchPhase::Cancelled,
+                    position: contact.last_position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                },
+            )
+        });
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let touch_id = TouchId(self.next_id);
+        self.active.insert(
+            key,
+            ActiveX11Touch {
+                touch_id,
+                window_id,
+                window,
+                last_position: position,
+            },
+        );
+        (touch_id, stale)
+    }
+
+    fn drop_window(&mut self, closed_window: xproto::Window) {
+        self.active
+            .retain(|_, contact| contact.window_id != closed_window);
+    }
+}
+
 pub struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
@@ -234,7 +288,9 @@ pub struct X11ClientState {
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
 
+    pub(crate) supports_xinput_touch: bool,
     pub(crate) supports_xinput_gestures: bool,
+    touch: X11TouchState,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
@@ -276,6 +332,7 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        state.touch.drop_window(x_window);
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -402,12 +459,15 @@ impl X11Connection {
             xinput_version.major_version >= 2,
             "XInput version >= 2 required."
         );
+        let supports_xinput_touch = xinput_version.major_version > 2
+            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 2);
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, touch support: {}, gesture support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
+            supports_xinput_touch,
             supports_xinput_gestures,
         );
 
@@ -554,7 +614,9 @@ impl X11Connection {
 
                 pointer_device_states,
 
+                supports_xinput_touch,
                 supports_xinput_gestures,
+                touch: X11TouchState::default(),
 
                 clipboard,
                 clipboard_item: None,
@@ -1284,6 +1346,13 @@ impl X11Client {
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 let mut state = self.0.borrow_mut();
+                if state.supports_xinput_touch
+                    && event
+                        .flags
+                        .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                {
+                    return Some(());
+                }
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1369,6 +1438,13 @@ impl X11Client {
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if self.0.borrow().supports_xinput_touch
+                    && event
+                        .flags
+                        .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                {
+                    return Some(());
+                }
                 #[cfg(target_os = "linux")]
                 if event.detail == 1 {
                     window.end_client_move();
@@ -1405,6 +1481,13 @@ impl X11Client {
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if self.0.borrow().supports_xinput_touch
+                    && event
+                        .flags
+                        .contains(xinput::PointerEventFlags::POINTER_EMULATED)
+                {
+                    return Some(());
+                }
                 // A move the window does itself (x11/window.rs `start_client_move`) takes the motion
                 // until the left button is up; a release it never saw ends it here.
                 #[cfg(target_os = "linux")]
@@ -1541,6 +1624,105 @@ impl X11Client {
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     reset_pointer_device_scroll_positions(pointer);
                 }
+            }
+            Event::XinputTouchBegin(event) => {
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let mut state = self.0.borrow_mut();
+                let modifiers = modifiers_from_xinput_info(event.mods);
+                state.modifiers = modifiers;
+                let position = point(
+                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
+                let (touch_id, stale) = state.touch.start(
+                    (event.sourceid, event.detail),
+                    window.x_window,
+                    window.clone(),
+                    position,
+                );
+                drop(state);
+                if let Some((stale_window, stale_touch)) = stale {
+                    stale_window.handle_input(PlatformInput::Touch(stale_touch));
+                }
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: touch_id,
+                    phase: TouchPhase::Started,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            Event::XinputTouchUpdate(event) => {
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                let mut state = self.0.borrow_mut();
+                let modifiers = modifiers_from_xinput_info(event.mods);
+                state.modifiers = modifiers;
+                let position = point(
+                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
+                let Some(contact) = state.touch.active.get_mut(&(event.sourceid, event.detail))
+                else {
+                    return Some(());
+                };
+                contact.last_position = position;
+                let touch_id = contact.touch_id;
+                drop(state);
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: touch_id,
+                    phase: TouchPhase::Moved,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            Event::XinputTouchEnd(event) => {
+                let mut state = self.0.borrow_mut();
+                let Some(contact) = state.touch.active.remove(&(event.sourceid, event.detail))
+                else {
+                    return Some(());
+                };
+                let modifiers = modifiers_from_xinput_info(event.mods);
+                state.modifiers = modifiers;
+                let position = point(
+                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+                );
+                let position = crate::fast::composition::x11::pointer_position(
+                    event.event,
+                    position,
+                    state.scale_factor,
+                );
+                let window_alive = state.windows.contains_key(&contact.window_id);
+                drop(state);
+                let window = self
+                    .get_window(event.event)
+                    .or_else(|| crate::fast::composition::x11::pointer_window(event.event))
+                    .or_else(|| window_alive.then_some(contact.window))?;
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: contact.touch_id,
+                    phase: TouchPhase::Ended,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
             }
             Event::XinputGesturePinchBegin(event) => {
                 let window = self.get_window(event.event)?;
@@ -1823,6 +2005,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let supports_xinput_touch = state.supports_xinput_touch;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1843,6 +2026,7 @@ impl X11Client {
             scale_factor,
             appearance,
             parent_window,
+            supports_xinput_touch,
             supports_xinput_gestures,
             is_bgr,
         )?;

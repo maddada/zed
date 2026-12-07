@@ -7,6 +7,7 @@ pub(crate) enum SerialKind {
     InputMethod,
     MouseEnter,
     MousePress,
+    TouchDown,
     KeyPress,
 }
 
@@ -70,7 +71,10 @@ impl SerialTracker {
     ) {
         let serial = Serial(value);
 
-        if matches!(&kind, SerialKind::KeyPress | SerialKind::MousePress) {
+        if matches!(
+            &kind,
+            SerialKind::KeyPress | SerialKind::MousePress | SerialKind::TouchDown
+        ) {
             self.latest_press = Some(Press {
                 serial,
                 focused_surface,
@@ -85,6 +89,10 @@ impl SerialTracker {
     /// Returns a serial with a raw value of 0 if the kind has not been tracked.
     pub fn get(&self, kind: SerialKind) -> Serial {
         self.serials.get(&kind).copied().unwrap_or(Serial(0))
+    }
+
+    pub fn latest_press_serial(&self) -> Option<Serial> {
+        self.latest_press.as_ref().map(|press| press.serial)
     }
 
     pub fn selection_serial(&self) -> Option<SelectionSerial> {
