@@ -6386,7 +6386,8 @@ impl Window {
             if matches!(
                 event,
                 PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_)
-            ) {
+            ) || matches!(&event, PlatformInput::Touch(touch) if touch.phase == crate::TouchPhase::Started)
+            {
                 self.take_pointer_from_other_windows(cx);
             }
         }

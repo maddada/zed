@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -107,8 +107,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -366,6 +366,8 @@ pub(crate) struct WaylandClientState {
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touch: WaylandTouchState,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -544,6 +546,79 @@ pub struct ClickState {
     last_click: Instant,
     last_location: Point<Pixels>,
     current_count: usize,
+}
+
+#[derive(Default)]
+struct WaylandTouchState {
+    next_id: u64,
+    active: HashMap<i32, ActiveWaylandTouch>,
+}
+
+struct ActiveWaylandTouch {
+    touch_id: TouchId,
+    surface_id: ObjectId,
+    window: WaylandWindowStatePtr,
+    last_position: Point<Pixels>,
+}
+
+impl WaylandTouchState {
+    fn start(
+        &mut self,
+        slot: i32,
+        surface_id: ObjectId,
+        window: WaylandWindowStatePtr,
+        position: Point<Pixels>,
+    ) -> (TouchId, Option<(WaylandWindowStatePtr, TouchEvent)>) {
+        let stale = self.active.remove(&slot).map(|contact| {
+            (
+                contact.window,
+                TouchEvent {
+                    id: contact.touch_id,
+                    phase: TouchPhase::Cancelled,
+                    position: contact.last_position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                },
+            )
+        });
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let touch_id = TouchId(self.next_id);
+        self.active.insert(
+            slot,
+            ActiveWaylandTouch {
+                touch_id,
+                surface_id,
+                window,
+                last_position: position,
+            },
+        );
+        (touch_id, stale)
+    }
+
+    fn cancel_all(&mut self) -> Vec<(WaylandWindowStatePtr, TouchEvent)> {
+        self.active
+            .drain()
+            .map(|(_, contact)| {
+                (
+                    contact.window,
+                    TouchEvent {
+                        id: contact.touch_id,
+                        phase: TouchPhase::Cancelled,
+                        position: contact.last_position,
+                        predicted_position: None,
+                        force: None,
+                        timestamp: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn drop_window(&mut self, closed_window: &WaylandWindowStatePtr) {
+        self.active
+            .retain(|_, contact| !contact.window.ptr_eq(closed_window));
+    }
 }
 
 pub(crate) struct KeyRepeat {
@@ -810,6 +885,7 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
         crate::fast::composition::wayland::forget_input_surfaces(&mut state, &closed_window);
+        state.touch.drop_window(&closed_window);
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -905,6 +981,9 @@ impl Drop for WaylandConnection {
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
+        }
+        if let Some(wl_touch) = &state.wl_touch {
+            wl_touch.release();
         }
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
@@ -1074,6 +1153,8 @@ impl WaylandConnection {
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
+            touch: WaylandTouchState::default(),
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1315,9 +1396,8 @@ impl WaylandConnection {
                 let popup_grab = options.grab.then(|| {
                     let serial = state
                         .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
+                        .latest_press_serial()
+                        .map_or(0, Serial::as_raw);
                     (serial != 0).then(|| (serial, state.wl_seat.clone()))
                 });
                 (Some(parent), popup_grab.flatten())
@@ -1624,11 +1704,19 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_pointer) = state.wl_pointer.take() {
                         wl_pointer.release();
                     }
+                    if let Some(wl_touch) = state.wl_touch.take() {
+                        wl_touch.release();
+                    }
+                    let cancelled_touches = state.touch.cancel_all();
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    drop(state);
+                    for (window, touch) in cancelled_touches {
+                        window.handle_input(PlatformInput::Touch(touch));
+                    }
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -2046,6 +2134,21 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 }
 
                 state.wl_pointer = Some(pointer);
+            }
+            let cancelled_touches = if capabilities.contains(wl_seat::Capability::Touch) {
+                if state.wl_touch.is_none() {
+                    state.wl_touch = Some(seat.get_touch(qh, ()));
+                }
+                Vec::new()
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                state.touch.cancel_all()
+            } else {
+                Vec::new()
+            };
+            drop(state);
+            for (window, touch) in cancelled_touches {
+                window.handle_input(PlatformInput::Touch(touch));
             }
         }
     }
@@ -2768,6 +2871,118 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let surface_id = surface.id();
+                let Some(window) =
+                    crate::fast::composition::wayland::get_pointer_window(&mut state, &surface_id)
+                else {
+                    return;
+                };
+                let position = crate::fast::composition::wayland::surface_position(
+                    &state,
+                    &surface_id,
+                    point(px(x as f32), px(y as f32)),
+                );
+                state.serial_tracker.update_with_focused_surface(
+                    SerialKind::TouchDown,
+                    serial,
+                    Some(window.surface()),
+                );
+                let (touch_id, stale) = state.touch.start(id, surface_id, window.clone(), position);
+                drop(state);
+                if let Some((stale_window, stale_touch)) = stale {
+                    stale_window.handle_input(PlatformInput::Touch(stale_touch));
+                }
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: touch_id,
+                    phase: TouchPhase::Started,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some((surface_id, window, touch_id)) =
+                    state.touch.active.get(&id).map(|contact| {
+                        (
+                            contact.surface_id.clone(),
+                            contact.window.clone(),
+                            contact.touch_id,
+                        )
+                    })
+                else {
+                    return;
+                };
+                let position = crate::fast::composition::wayland::surface_position(
+                    &state,
+                    &surface_id,
+                    point(px(x as f32), px(y as f32)),
+                );
+                if let Some(contact) = state.touch.active.get_mut(&id) {
+                    contact.last_position = position;
+                }
+                drop(state);
+                window.handle_input(PlatformInput::Touch(TouchEvent {
+                    id: touch_id,
+                    phase: TouchPhase::Moved,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }));
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some(contact) = state.touch.active.remove(&id) else {
+                    return;
+                };
+                drop(state);
+                contact
+                    .window
+                    .handle_input(PlatformInput::Touch(TouchEvent {
+                        id: contact.touch_id,
+                        phase: TouchPhase::Ended,
+                        position: contact.last_position,
+                        predicted_position: None,
+                        force: None,
+                        timestamp: None,
+                    }));
+            }
+            wl_touch::Event::Cancel => {
+                let cancelled = state.touch.cancel_all();
+                drop(state);
+                for (window, touch) in cancelled {
+                    window.handle_input(PlatformInput::Touch(touch));
+                }
+            }
+            wl_touch::Event::Frame
+            | wl_touch::Event::Shape { .. }
+            | wl_touch::Event::Orientation { .. }
+            | _ => {}
         }
     }
 }

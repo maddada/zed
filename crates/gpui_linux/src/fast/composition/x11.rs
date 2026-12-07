@@ -56,12 +56,14 @@ impl Composition {
         x_window: xproto::Window,
         depth: u8,
         visual_id: u32,
+        supports_xinput_touch: bool,
     ) -> Self {
         Self(Rc::new(RefCell::new(X11Composition {
             xcb: xcb.clone(),
             x_window,
             depth,
             visual_id,
+            supports_xinput_touch,
             base_surface: None,
             native_surfaces: Vec::new(),
             order: Vec::new(),
@@ -83,6 +85,7 @@ struct X11Composition {
     x_window: xproto::Window,
     depth: u8,
     visual_id: u32,
+    supports_xinput_touch: bool,
     base_surface: Option<CompositionSurfaceId>,
     native_surfaces: Vec<Weak<RefCell<X11NativeSurfaceState>>>,
     order: Vec<PlatformCompositionSurface>,
@@ -627,6 +630,7 @@ impl X11Composition {
                     self.depth,
                     self.visual_id,
                     size,
+                    self.supports_xinput_touch,
                 )?;
                 INPUT_WINDOWS.with(|windows| {
                     windows.borrow_mut().insert(
@@ -774,6 +778,7 @@ impl OverlayWindow {
         depth: u8,
         visual_id: u32,
         size: Size<DevicePixels>,
+        supports_xinput_touch: bool,
     ) -> anyhow::Result<Self> {
         let x_window = xcb.generate_id()?;
         check_reply(
@@ -824,19 +829,23 @@ impl OverlayWindow {
         overlay.set_popup_hints(xcb, parent)?;
         // An empty input shape until the first frame sets it from content.
         overlay.set_input(xcb, Vec::new())?;
+        let mut xi_event_mask = xinput::XIEventMask::MOTION
+            | xinput::XIEventMask::BUTTON_PRESS
+            | xinput::XIEventMask::BUTTON_RELEASE
+            | xinput::XIEventMask::ENTER
+            | xinput::XIEventMask::LEAVE;
+        if supports_xinput_touch {
+            xi_event_mask |= xinput::XIEventMask::TOUCH_BEGIN
+                | xinput::XIEventMask::TOUCH_UPDATE
+                | xinput::XIEventMask::TOUCH_END;
+        }
         check_reply(
             || "X11 XiSelectEvents for the overlay window failed.",
             xcb.xinput_xi_select_events(
                 x_window,
                 &[xinput::EventMask {
                     deviceid: XINPUT_ALL_DEVICE_GROUPS,
-                    mask: vec![
-                        xinput::XIEventMask::MOTION
-                            | xinput::XIEventMask::BUTTON_PRESS
-                            | xinput::XIEventMask::BUTTON_RELEASE
-                            | xinput::XIEventMask::ENTER
-                            | xinput::XIEventMask::LEAVE,
-                    ],
+                    mask: vec![xi_event_mask],
                 }],
             ),
         )?;
