@@ -354,6 +354,17 @@ impl WgpuDynamicTexture {
         Ok(())
     }
 
+    /// Reads the contents back (see [`WgpuContext::read_texture`]): for
+    /// pictures of what the texture shows, not per-frame use.
+    pub fn read_back(&self) -> Result<Vec<u8>> {
+        let texture = self
+            .context
+            .fast_dynamic_textures
+            .texture(self.texture.id())
+            .context("dynamic texture was removed")?;
+        self.context.read_texture(&texture)
+    }
+
     /// Marks the contents written after [`Self::copy_from_textures`]: what
     /// `render` does after its closure. Outside paint it requests a redraw.
     pub fn refresh(&self, window: &mut Window) -> Result<()> {

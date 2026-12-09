@@ -50,8 +50,8 @@ impl WgpuContext {
     /// Allocates a GPU-written dynamic texture on this context's device.
     ///
     /// The view uses `color_texture_format()` and `RENDER_ATTACHMENT |
-    /// TEXTURE_BINDING | COPY_DST` (the last for `copy_from_textures`). There is
-    /// no initial pixel upload. Render new contents
+    /// TEXTURE_BINDING | COPY_DST | COPY_SRC` (for `copy_from_textures` and
+    /// `read_back`). There is no initial pixel upload. Render new contents
     /// with `WgpuDynamicTexture::render`, then paint with its `paint` method.
     pub fn create_dynamic_texture(&self, size: Size<DevicePixels>) -> Result<WgpuDynamicTexture> {
         anyhow::ensure!(!self.device_lost(), "dynamic texture device is lost");
@@ -76,7 +76,8 @@ impl WgpuContext {
             format: self.color_texture_format(),
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_DST,
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let texture = DynamicTexture::new_gpu(size)?;
@@ -127,6 +128,16 @@ impl WgpuDynamicTexture {
     /// Call during paint in a window using the creating context.
     pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<()> {
         window.paint_dynamic_texture(bounds, self.texture)
+    }
+
+    /// [`Self::paint`] with rounded corners.
+    pub fn paint_with_corners(
+        &self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+        corner_radii: gpui::Corners<Pixels>,
+    ) -> Result<()> {
+        window.paint_dynamic_texture_with_corners(bounds, self.texture, corner_radii)
     }
 }
 

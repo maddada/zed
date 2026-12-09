@@ -345,6 +345,7 @@ pub(crate) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     texture: DynamicTexture,
+    corner_radii: crate::Corners<Pixels>,
 ) -> Result<()> {
     window.invalidator.debug_assert_paint();
 
@@ -370,7 +371,7 @@ pub(crate) fn paint(
         grayscale: false.into(),
         bounds: window.snap_bounds(bounds),
         content_mask: window.snapped_content_mask(),
-        corner_radii: Default::default(),
+        corner_radii: corner_radii.scale(window.scale_factor()),
         tile,
         opacity: window.element_opacity(),
     });
@@ -457,7 +458,17 @@ impl Window {
         bounds: Bounds<Pixels>,
         texture: DynamicTexture,
     ) -> Result<()> {
-        paint(self, bounds, texture)
+        paint(self, bounds, texture, Default::default())
+    }
+
+    /// [`Self::paint_dynamic_texture`] with rounded corners.
+    pub fn paint_dynamic_texture_with_corners(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: DynamicTexture,
+        corner_radii: crate::Corners<Pixels>,
+    ) -> Result<()> {
+        paint(self, bounds, texture, corner_radii)
     }
 
     /// Releases a mutable texture and its GPU memory.
