@@ -1,0 +1,318 @@
+//! External textures: frames another GPU client drew (a browser engine's
+//! compositor, a video decoder) shown through a [`WgpuDynamicTexture`] without
+//! a round trip through CPU memory.
+//!
+//! - [`WgpuContext::current`] hands a producer the context this thread's
+//!   windows draw with, so it imports into the same device GPUI samples from.
+//! - On Linux (Vulkan), [`WgpuContext::import_dmabuf`] wraps a single-plane
+//!   dmabuf as a `wgpu::Texture` (wgpu-hal's `texture_from_dmabuf_fd` plus
+//!   `create_texture_from_hal`), and [`WgpuDynamicTexture::copy_from_texture`]
+//!   copies it in on the GPU. The device asks for
+//!   `VULKAN_EXTERNAL_MEMORY_DMA_BUF` whenever the adapter offers it: the
+//!   feature only unlocks the import call, since wgpu-hal enables the
+//!   underlying extensions whenever the driver has them.
+//!
+//! The copy, rather than sampling the import directly, lets the producer
+//! reuse its buffer as soon as the copy finished (`wait: true`), and keeps the
+//! sprite pipeline's single texture format.
+
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+
+use anyhow::{Context as _, Result};
+use gpui::{DevicePixels, Size, Window};
+
+use crate::{GpuContext, WgpuContext, WgpuDynamicTexture};
+
+thread_local! {
+    /// The shared context of the windows created on this thread (the platform
+    /// shares one per client and replaces its contents on device recovery).
+    static CURRENT: RefCell<Option<Weak<RefCell<Option<WgpuContext>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Called by every renderer that draws with a shared context.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn register_gpu_context(context: &GpuContext) {
+    CURRENT.with(|current| *current.borrow_mut() = Some(Rc::downgrade(context)));
+}
+
+/// Device features external textures use, when the adapter has them.
+pub(crate) fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if adapter.get_info().backend == wgpu::Backend::Vulkan {
+        return adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    }
+    let _ = adapter;
+    wgpu::Features::empty()
+}
+
+/// A single-plane dmabuf to import with [`WgpuContext::import_dmabuf`].
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Debug)]
+pub struct DmabufImport<'a> {
+    /// The plane's file descriptor. It is duplicated; the caller keeps it.
+    pub fd: std::os::fd::BorrowedFd<'a>,
+    pub width: u32,
+    pub height: u32,
+    /// `Bgra8Unorm` for DRM `ARGB8888`/`XRGB8888`, `Rgba8Unorm` for `ABGR8888`.
+    pub format: wgpu::TextureFormat,
+    /// The DRM format modifier (`0` is linear).
+    pub modifier: u64,
+    /// Bytes per row of the plane.
+    pub stride: u32,
+    /// Byte offset of the plane in the buffer.
+    pub offset: u64,
+}
+
+impl WgpuContext {
+    /// The context the windows on this thread draw with, if a window was
+    /// created here. It follows device recovery: call it again after a loss
+    /// instead of keeping the returned clone.
+    pub fn current() -> Option<WgpuContext> {
+        CURRENT.with(|current| {
+            let shared = current.borrow().as_ref()?.upgrade()?;
+            let context = shared.try_borrow().ok()?.clone();
+            context.filter(|context| !context.device_lost())
+        })
+    }
+
+    /// Whether [`Self::import_dmabuf`] can work on this device.
+    pub fn supports_dmabuf_import(&self) -> bool {
+        cfg!(any(target_os = "linux", target_os = "freebsd"))
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+    }
+
+    /// The DRM render node (`major`, `minor`) of this device's GPU, when the
+    /// driver reports it (`VK_EXT_physical_device_drm`); `/dev/dri/renderD<minor>`
+    /// on Linux. Producers allocate their buffers there so imports stay on one GPU.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn drm_render_node(&self) -> Option<(u32, u32)> {
+        use ash::vk;
+        // SAFETY: the hal device is only read, and outlives this call.
+        let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+        let instance = hal_device.shared_instance().raw_instance();
+        let physical_device = hal_device.raw_physical_device();
+        // SAFETY: a valid physical device of this instance.
+        let extensions =
+            unsafe { instance.enumerate_device_extension_properties(physical_device) }.ok()?;
+        let has_drm = extensions.iter().any(|extension| {
+            extension.extension_name_as_c_str().ok() == Some(ash::ext::physical_device_drm::NAME)
+        });
+        if !has_drm {
+            return None;
+        }
+        let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        // SAFETY: the extension is present, so the chained struct is understood.
+        unsafe { instance.get_physical_device_properties2(physical_device, &mut properties) };
+        (drm.has_render != 0).then(|| (drm.render_major as u32, drm.render_minor as u32))
+    }
+
+    /// Wraps a dmabuf as a texture usable as a copy source on this device.
+    ///
+    /// The texture holds its own reference to the buffer's memory (the fd is
+    /// duplicated); its contents are whatever the producer last wrote, so copy
+    /// out of it before the producer reuses the buffer.
+    ///
+    /// # Safety
+    ///
+    /// The buffer must hold a `width` x `height` image of `format` laid out as
+    /// `modifier`, `stride` and `offset` describe, and the producer's writes
+    /// must be finished (or fenced) before this device reads it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub unsafe fn import_dmabuf(&self, import: &DmabufImport<'_>) -> Result<wgpu::Texture> {
+        anyhow::ensure!(
+            self.supports_dmabuf_import(),
+            "this device cannot import dmabufs"
+        );
+        anyhow::ensure!(
+            import.width > 0 && import.height > 0,
+            "dmabuf size must be positive"
+        );
+        let fd = import
+            .fd
+            .try_clone_to_owned()
+            .context("duplicating dmabuf fd")?;
+        let size = wgpu::Extent3d {
+            width: import.width,
+            height: import.height,
+            depth_or_array_layers: 1,
+        };
+        let hal_descriptor = wgpu::hal::TextureDescriptor {
+            label: Some("external_dmabuf"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: import.format,
+            usage: wgpu::TextureUses::COPY_SRC,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        let hal_texture = {
+            // SAFETY: only used for this call; the hal device outlives it.
+            let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                .context("the device is not Vulkan")?;
+            // SAFETY: the caller guarantees the layout; the feature was checked above.
+            unsafe {
+                hal_device.texture_from_dmabuf_fd(
+                    fd,
+                    &hal_descriptor,
+                    import.modifier,
+                    import.stride as u64,
+                    import.offset,
+                )
+            }
+            .map_err(|error| anyhow::anyhow!("importing dmabuf: {error}"))?
+        };
+        // SAFETY: made on this device from `hal_descriptor`; its memory holds the
+        // producer's pixels, so it counts as cleared (wgpu must not zero it).
+        Ok(unsafe {
+            self.device
+                .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                    hal_texture,
+                    &wgpu::TextureDescriptor {
+                        label: Some("external_dmabuf"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: import.format,
+                        usage: wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    },
+                    wgpu::TextureUses::UNINITIALIZED,
+                    true,
+                )
+        })
+    }
+
+    /// Reads a 4-byte-per-pixel texture back to CPU memory, tightly packed,
+    /// top row first. Blocks until the GPU finished. For startup probes and
+    /// diagnostics, not per-frame use. The texture needs `COPY_SRC`.
+    pub fn read_texture(&self, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            texture.format().block_copy_size(None) == Some(4),
+            "read_texture supports 4-byte formats only"
+        );
+        let (width, height) = (texture.width(), texture.height());
+        let row = width * 4;
+        let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("external_texture_readback"),
+            size: padded_row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("external_texture_readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(2)),
+            })
+            .map_err(|error| anyhow::anyhow!("waiting for readback: {error}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| anyhow::anyhow!("mapping readback: {error}"))?;
+        let mut pixels = Vec::with_capacity((row * height) as usize);
+        for y in 0..height as usize {
+            let start = y * padded_row as usize;
+            pixels.extend_from_slice(&mapped[start..start + row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok(pixels)
+    }
+}
+
+impl WgpuDynamicTexture {
+    /// The texture's size in device pixels.
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.size
+    }
+
+    /// The texture's format (the context's `color_texture_format()`).
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.context.color_texture_format()
+    }
+
+    /// Copies `source` (same format, `COPY_SRC`) into the top-left of this
+    /// texture on the GPU and submits, without a window: for producers whose
+    /// frames arrive outside paint. The overlapping size is copied when the
+    /// two differ. With `wait`, blocks until the copy finished, for producers
+    /// that reuse the source as soon as this returns.
+    ///
+    /// Windows are not refreshed: call [`Self::refresh`] from the window, or
+    /// notify the view, so the next frame samples the new contents.
+    pub fn copy_from_texture(&self, source: &wgpu::Texture, wait: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self.context.device_lost(),
+            "dynamic texture device is lost"
+        );
+        anyhow::ensure!(
+            source.format() == self.format(),
+            "source format {:?} differs from the dynamic texture's {:?}",
+            source.format(),
+            self.format()
+        );
+        let target = self
+            .context
+            .fast_dynamic_textures
+            .texture(self.texture.id())
+            .context("dynamic texture was removed")?;
+        let extent = wgpu::Extent3d {
+            width: source.width().min(target.width()),
+            height: source.height().min(target.height()),
+            depth_or_array_layers: 1,
+        };
+        let mut encoder =
+            self.context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("external_texture_copy"),
+                });
+        encoder.copy_texture_to_texture(source.as_image_copy(), target.as_image_copy(), extent);
+        let submission = self.context.queue.submit([encoder.finish()]);
+        if wait {
+            self.context
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(std::time::Duration::from_millis(500)),
+                })
+                .map_err(|error| anyhow::anyhow!("waiting for the copy: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Marks the contents written after [`Self::copy_from_texture`]: what
+    /// `render` does after its closure. Outside paint it requests a redraw.
+    pub fn refresh(&self, window: &mut Window) -> Result<()> {
+        window.refresh_dynamic_texture(self.texture)
+    }
+}

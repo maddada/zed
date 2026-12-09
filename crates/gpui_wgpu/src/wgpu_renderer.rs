@@ -347,6 +347,7 @@ impl WgpuRenderer {
                 compositor_gpu,
             )?),
         };
+        crate::fast::external_texture::register_gpu_context(&gpu_context);
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
 

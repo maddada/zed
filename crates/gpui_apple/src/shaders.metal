@@ -912,6 +912,19 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+// A BGRA surface (an IOSurface another process drew, such as a windowless
+// browser's frame). Metal samples BGRA textures as RGBA. The source holds
+// premultiplied colour and the surface pipeline blends straight alpha.
+fragment float4 surface_bgra_fragment(SurfaceFragmentInput input [[stage_in]],
+                                      texture2d<float> bgra_texture
+                                      [[texture(SurfaceInputIndex_YTexture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  float4 color = bgra_texture.sample(texture_sampler, input.texture_position);
+  float4 straight = color.a > 0.0 ? float4(color.rgb / color.a, color.a)
+                                  : float4(0.0);
+  return straight;
+}
+
 struct EffectPassVertexOutput {
   float4 position [[position]];
 };

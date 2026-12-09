@@ -13,11 +13,17 @@ use parking_lot::Mutex;
 use crate::WgpuContext;
 
 #[derive(Clone, Default)]
-pub(crate) struct TextureStore(Arc<Mutex<HashMap<DynamicTextureId, wgpu::TextureView>>>);
+pub(crate) struct TextureStore(
+    Arc<Mutex<HashMap<DynamicTextureId, (wgpu::Texture, wgpu::TextureView)>>>,
+);
 
 impl TextureStore {
     pub(crate) fn view(&self, id: DynamicTextureId) -> Option<wgpu::TextureView> {
-        self.0.lock().get(&id).cloned()
+        self.0.lock().get(&id).map(|(_, view)| view.clone())
+    }
+
+    pub(crate) fn texture(&self, id: DynamicTextureId) -> Option<wgpu::Texture> {
+        self.0.lock().get(&id).map(|(texture, _)| texture.clone())
     }
 }
 
@@ -35,15 +41,17 @@ impl TextureStore {
 /// `render` refuses a lost device; `paint` can still succeed for a stale owner,
 /// but the replacement context skips its sprite and displays no texture.
 pub struct WgpuDynamicTexture {
-    context: WgpuContext,
-    texture: DynamicTexture,
+    pub(crate) context: WgpuContext,
+    pub(crate) texture: DynamicTexture,
+    pub(crate) size: Size<DevicePixels>,
 }
 
 impl WgpuContext {
     /// Allocates a GPU-written dynamic texture on this context's device.
     ///
     /// The view uses `color_texture_format()` and `RENDER_ATTACHMENT |
-    /// TEXTURE_BINDING`. There is no initial pixel upload. Render new contents
+    /// TEXTURE_BINDING | COPY_DST` (the last for `copy_from_texture`). There is
+    /// no initial pixel upload. Render new contents
     /// with `WgpuDynamicTexture::render`, then paint with its `paint` method.
     pub fn create_dynamic_texture(&self, size: Size<DevicePixels>) -> Result<WgpuDynamicTexture> {
         anyhow::ensure!(!self.device_lost(), "dynamic texture device is lost");
@@ -66,17 +74,21 @@ impl WgpuContext {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.color_texture_format(),
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let texture = DynamicTexture::new_gpu(size)?;
+        let view = target.create_view(&Default::default());
         self.fast_dynamic_textures
             .0
             .lock()
-            .insert(texture.id(), target.create_view(&Default::default()));
+            .insert(texture.id(), (target, view));
         Ok(WgpuDynamicTexture {
             context: self.clone(),
             texture,
+            size,
         })
     }
 }
