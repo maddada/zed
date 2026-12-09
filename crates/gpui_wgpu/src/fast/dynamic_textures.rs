@@ -50,7 +50,7 @@ impl WgpuContext {
     /// Allocates a GPU-written dynamic texture on this context's device.
     ///
     /// The view uses `color_texture_format()` and `RENDER_ATTACHMENT |
-    /// TEXTURE_BINDING | COPY_DST` (the last for `copy_from_texture`). There is
+    /// TEXTURE_BINDING | COPY_DST` (the last for `copy_from_textures`). There is
     /// no initial pixel upload. Render new contents
     /// with `WgpuDynamicTexture::render`, then paint with its `paint` method.
     pub fn create_dynamic_texture(&self, size: Size<DevicePixels>) -> Result<WgpuDynamicTexture> {

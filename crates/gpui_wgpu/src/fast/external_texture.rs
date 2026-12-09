@@ -6,7 +6,7 @@
 //!   windows draw with, so it imports into the same device GPUI samples from.
 //! - On Linux (Vulkan), [`WgpuContext::import_dmabuf`] wraps a single-plane
 //!   dmabuf as a `wgpu::Texture` (wgpu-hal's `texture_from_dmabuf_fd` plus
-//!   `create_texture_from_hal`), and [`WgpuDynamicTexture::copy_from_texture`]
+//!   `create_texture_from_hal`), and [`WgpuDynamicTexture::copy_from_textures`]
 //!   copies it in on the GPU. The device asks for
 //!   `VULKAN_EXTERNAL_MEMORY_DMA_BUF` whenever the adapter offers it: the
 //!   feature only unlocks the import call, since wgpu-hal enables the
@@ -22,7 +22,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, Size, Window};
+use gpui::{DevicePixels, Point, Size, Window};
 
 use crate::{GpuContext, WgpuContext, WgpuDynamicTexture};
 
@@ -261,42 +261,86 @@ impl WgpuDynamicTexture {
         self.context.color_texture_format()
     }
 
-    /// Copies `source` (same format, `COPY_SRC`) into the top-left of this
-    /// texture on the GPU and submits, without a window: for producers whose
-    /// frames arrive outside paint. The overlapping size is copied when the
-    /// two differ. With `wait`, blocks until the copy finished, for producers
-    /// that reuse the source as soon as this returns.
+    /// Copies each source (same format, `COPY_SRC`) into this texture with its
+    /// top-left at the given point, in order, on the GPU, and submits once,
+    /// without a window: for producers whose frames arrive outside paint (a
+    /// page, then a popup drawn over it). Parts outside the texture are cut
+    /// off. With `wait`, blocks until the copies finished, for producers that
+    /// reuse a source as soon as this returns.
     ///
     /// Windows are not refreshed: call [`Self::refresh`] from the window, or
     /// notify the view, so the next frame samples the new contents.
-    pub fn copy_from_texture(&self, source: &wgpu::Texture, wait: bool) -> Result<()> {
+    pub fn copy_from_textures(
+        &self,
+        sources: &[(&wgpu::Texture, Point<DevicePixels>)],
+        wait: bool,
+    ) -> Result<()> {
         anyhow::ensure!(
             !self.context.device_lost(),
             "dynamic texture device is lost"
-        );
-        anyhow::ensure!(
-            source.format() == self.format(),
-            "source format {:?} differs from the dynamic texture's {:?}",
-            source.format(),
-            self.format()
         );
         let target = self
             .context
             .fast_dynamic_textures
             .texture(self.texture.id())
             .context("dynamic texture was removed")?;
-        let extent = wgpu::Extent3d {
-            width: source.width().min(target.width()),
-            height: source.height().min(target.height()),
-            depth_or_array_layers: 1,
-        };
         let mut encoder =
             self.context
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("external_texture_copy"),
                 });
-        encoder.copy_texture_to_texture(source.as_image_copy(), target.as_image_copy(), extent);
+        for (source, origin) in sources {
+            anyhow::ensure!(
+                source.format() == self.format(),
+                "source format {:?} differs from the dynamic texture's {:?}",
+                source.format(),
+                self.format()
+            );
+            let (x, y) = (origin.x.0, origin.y.0);
+            let source_x = (-x).max(0) as u32;
+            let source_y = (-y).max(0) as u32;
+            let target_x = x.max(0) as u32;
+            let target_y = y.max(0) as u32;
+            let width = source
+                .width()
+                .saturating_sub(source_x)
+                .min(target.width().saturating_sub(target_x));
+            let height = source
+                .height()
+                .saturating_sub(source_y)
+                .min(target.height().saturating_sub(target_y));
+            if width == 0 || height == 0 {
+                continue;
+            }
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: source_x,
+                        y: source_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: target_x,
+                        y: target_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let submission = self.context.queue.submit([encoder.finish()]);
         if wait {
             self.context
@@ -310,7 +354,7 @@ impl WgpuDynamicTexture {
         Ok(())
     }
 
-    /// Marks the contents written after [`Self::copy_from_texture`]: what
+    /// Marks the contents written after [`Self::copy_from_textures`]: what
     /// `render` does after its closure. Outside paint it requests a redraw.
     pub fn refresh(&self, window: &mut Window) -> Result<()> {
         window.refresh_dynamic_texture(self.texture)
