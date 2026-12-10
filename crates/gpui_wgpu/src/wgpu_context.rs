@@ -441,6 +441,7 @@ impl WgpuContext {
                 Subpixel text antialiasing will be disabled."
             );
         }
+        required_features |= crate::fast::external_texture::optional_device_features(adapter);
 
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         // GL is WebGL2 in a browser and GLES through EGL on Android (and Linux as a fallback). Both

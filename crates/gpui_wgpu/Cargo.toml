@@ -43,6 +43,9 @@ font-kit = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
+# The version wgpu-hal's Vulkan backend links: external textures read the
+# device's DRM render node through it (fast/external_texture.rs).
+ash = "0.38"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }

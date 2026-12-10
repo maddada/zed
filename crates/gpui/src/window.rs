@@ -2179,23 +2179,50 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_resize(Box::new({
-            let mut cx = cx.to_async();
-            move |_, _| {
+        // CDXC:DisplayChange 2026-12-09 WHY:
+        // AppKit reports a frame change synchronously, so a window placed or resized from inside an App update (an `NSWindow setFrame:` from app code, a child window following its parent, an activation observer laying out a panel) calls back here while App is still borrowed. `handle.update` then failed with "RefCell already borrowed" and the new size or position was lost, leaving the window laid out for its old frame. Run the update now when App is free, and otherwise as soon as it is, coalesced so a live drag queues at most one catch-up; `bounds_changed` and `moved` read the platform's current frame, so the late run sees the final one.
+        fn on_frame_change(
+            cx: &crate::AsyncApp,
+            handle: AnyWindowHandle,
+            pending: &Rc<Cell<bool>>,
+            what: &'static str,
+            apply: fn(&mut Window, &mut App),
+        ) {
+            if pending.get() {
+                return;
+            }
+            let applied = cx.try_update(|cx| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
+                    .update(cx, |_, window, cx| apply(window, cx))
+                    .with_context(|| format!("handling {what} for window {:?}", handle.window_id()))
                     .log_err();
+            });
+            if applied.is_some() {
+                return;
+            }
+            pending.set(true);
+            let pending = pending.clone();
+            cx.update_or_defer(move |cx| {
+                pending.set(false);
+                handle
+                    .update(cx, |_, window, cx| apply(window, cx))
+                    .with_context(|| format!("handling {what} for window {:?}", handle.window_id()))
+                    .log_err();
+            });
+        }
+        platform_window.on_resize(Box::new({
+            let cx = cx.to_async();
+            let pending = Rc::new(Cell::new(false));
+            move |_, _| {
+                on_frame_change(&cx, handle, &pending, "resize", |window, cx| {
+                    window.bounds_changed(cx)
+                })
             }
         }));
         platform_window.on_moved(Box::new({
-            let mut cx = cx.to_async();
-            move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.moved(cx))
-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
-            }
+            let cx = cx.to_async();
+            let pending = Rc::new(Cell::new(false));
+            move || on_frame_change(&cx, handle, &pending, "move", |window, cx| window.moved(cx))
         }));
         // CDXC:DisplayChange 2026-10-27 WHY:
         // Plugging in or unplugging a monitor on Windows makes code inside an App update call `SetWindowPos`, which sends `WM_MOVE` before it returns; when that lands the window on another monitor the platform reports a display change while App is still borrowed, and `AsyncApp::update` panicked with "RefCell already borrowed", closing the app. Run the update now when App is free, and otherwise defer it to the foreground executor so the window still learns its new display.
@@ -2203,13 +2230,19 @@ impl Window {
             let cx = cx.to_async();
             let foreground_executor = cx.foreground_executor().clone();
             move || {
-                if cx.try_update(|cx| Window::display_changed(handle, cx)).is_some() {
+                if cx
+                    .try_update(|cx| Window::display_changed(handle, cx))
+                    .is_some()
+                {
                     return;
                 }
                 let cx = cx.clone();
                 foreground_executor
                     .spawn(async move {
-                        if cx.try_update(|cx| Window::display_changed(handle, cx)).is_none() {
+                        if cx
+                            .try_update(|cx| Window::display_changed(handle, cx))
+                            .is_none()
+                        {
                             log::error!("display change for {handle:?} dropped: app unavailable");
                         }
                     })
@@ -3486,7 +3519,8 @@ impl Window {
         &self,
         max_width: u32,
     ) -> Option<crate::WallpaperSnapshot> {
-        self.platform_window.background_wallpaper_snapshot(max_width)
+        self.platform_window
+            .background_wallpaper_snapshot(max_width)
     }
 
     /// Whether a wallpaper background's picture stays still against the screen while the window
