@@ -574,12 +574,14 @@ impl<T: 'static> Entity<T> {
 
     /// Read the entity referenced by this handle with the given function.
     #[inline]
+    #[track_caller]
     pub fn read_with<R, C: AppContext>(&self, cx: &C, f: impl FnOnce(&T, &App) -> R) -> R {
         cx.read_entity(self, f)
     }
 
     /// Updates the entity referenced by this handle with the given function.
     #[inline]
+    #[track_caller]
     pub fn update<R, C: AppContext>(
         &self,
         cx: &mut C,
@@ -606,6 +608,7 @@ impl<T: 'static> Entity<T> {
     /// the referenced entity still exists, within a visual context that has a window.
     /// Returns an error if the window has been closed.
     #[inline]
+    #[track_caller]
     pub fn update_in<R, C: VisualContext>(
         &self,
         cx: &mut C,
@@ -886,6 +889,7 @@ impl<T: 'static> WeakEntity<T> {
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
     #[inline(always)]
+    #[track_caller]
     pub fn update<C, R>(
         &self,
         cx: &mut C,
@@ -902,6 +906,7 @@ impl<T: 'static> WeakEntity<T> {
     /// the referenced entity still exists, within a visual context that has a window.
     /// Returns an error if the entity has been released.
     #[inline(always)]
+    #[track_caller]
     pub fn update_in<C, R>(
         &self,
         cx: &mut C,
@@ -921,6 +926,7 @@ impl<T: 'static> WeakEntity<T> {
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
     #[inline(always)]
+    #[track_caller]
     pub fn read_with<C, R>(&self, cx: &C, read: impl FnOnce(&T, &App) -> R) -> Result<R>
     where
         C: AppContext,
