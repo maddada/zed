@@ -6,8 +6,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::Result;
-use gpui::{Bounds, DevicePixels, DynamicTexture, DynamicTextureId, Pixels, Size, Window};
+use anyhow::{Context as _, Result};
+use gpui::{Bounds, DevicePixels, DynamicTexture, DynamicTextureId, Pixels, Point, Size, Window};
 use parking_lot::Mutex;
 
 use crate::WgpuContext;
@@ -47,6 +47,12 @@ pub struct WgpuDynamicTexture {
 }
 
 impl WgpuContext {
+    /// Whether this context runs on a software rasterizer (llvmpipe, SwiftShader, WARP)
+    /// rather than a hardware GPU.
+    pub fn is_software_adapter(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+    }
+
     /// Allocates a GPU-written dynamic texture on this context's device.
     ///
     /// The view uses `color_texture_format()` and `RENDER_ATTACHMENT |
@@ -122,6 +128,75 @@ impl WgpuDynamicTexture {
         let result = render(&view)?;
         window.refresh_dynamic_texture(self.texture)?;
         Ok(result)
+    }
+
+    /// Uploads BGRA8 CPU pixels directly into a sub-rectangle of this texture via `queue.write_texture`,
+    /// avoiding full-frame sprite atlas allocations and clones. `bytes` starts at the top-left pixel
+    /// of the region and has `bytes_per_row` bytes between consecutive rows.
+    ///
+    /// Call [`Self::refresh`] from the window after finishing uploads for the frame so GPUI samples
+    /// the updated contents.
+    pub fn write_region(
+        &self,
+        origin: Point<DevicePixels>,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+        bytes_per_row: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.context.device_lost(),
+            "dynamic texture device is lost"
+        );
+        anyhow::ensure!(
+            origin.x.0 >= 0 && origin.y.0 >= 0 && size.width.0 > 0 && size.height.0 > 0,
+            "dynamic texture region must have non-negative origin and positive size"
+        );
+        let x = origin.x.0 as u32;
+        let y = origin.y.0 as u32;
+        let width = size.width.0 as u32;
+        let height = size.height.0 as u32;
+        let tex_width = self.size.width.0 as u32;
+        let tex_height = self.size.height.0 as u32;
+        anyhow::ensure!(
+            x.saturating_add(width) <= tex_width && y.saturating_add(height) <= tex_height,
+            "dynamic texture region ({x},{y} {width}x{height}) exceeds texture size ({tex_width}x{tex_height})"
+        );
+        let row_bytes = width as usize * 4;
+        anyhow::ensure!(
+            bytes_per_row as usize >= row_bytes,
+            "bytes_per_row ({bytes_per_row}) is smaller than region row width ({row_bytes})"
+        );
+        let required = (height as usize - 1) * bytes_per_row as usize + row_bytes;
+        anyhow::ensure!(
+            bytes.len() >= required,
+            "pixel slice ({} bytes) is smaller than required region ({required} bytes)",
+            bytes.len()
+        );
+        let target = self
+            .context
+            .fast_dynamic_textures
+            .texture(self.texture.id())
+            .context("dynamic texture was removed")?;
+        self.context.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes[..required],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
     }
 
     /// Paints with the window's current clipping, opacity and painter order.

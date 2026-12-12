@@ -118,6 +118,7 @@ enum RefreshState {
     PeriodicRefresh {
         refresh_rate: Duration,
         event_loop_token: RegistrationToken,
+        last_checked: Instant,
     },
 }
 
@@ -163,12 +164,22 @@ pub struct Xdnd {
 struct PointerDeviceState {
     horizontal: ScrollAxisState,
     vertical: ScrollAxisState,
+    /// True when the XInput1 device type is `TOUCHPAD` (Xorg libinput/synaptics).
+    is_touchpad: bool,
+    /// True for XWayland's unified `xwayland-pointer` device, where touchpads and mice share one
+    /// slave pointer and touchpads are distinguished by fractional valuator steps.
+    is_xwayland_pointer: bool,
+    /// Last time an `xwayland-pointer` emitted a fractional scroll step, keeping a touchpad
+    /// gesture precise even if an individual frame happens to land on a whole increment.
+    recent_fractional_scroll: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct ScrollAxisState {
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
+    /// Raw valuator delta representing one scroll detent (`increment` from XI2 ScrollClass).
+    increment: f32,
     /// Conversion factor from scroll units to lines.
     multiplier: f32,
     /// Last scroll value for calculating scroll delta.
@@ -1140,6 +1151,7 @@ impl X11Client {
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                self.0.borrow_mut().recheck_refresh_loop(event.window);
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
@@ -1426,6 +1438,7 @@ impl X11Client {
                                 position,
                                 scroll_delta,
                                 modifiers,
+                                false,
                             )));
                         }
                     }
@@ -1551,13 +1564,14 @@ impl X11Client {
 
                 state = self.0.borrow_mut();
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
-                    let scroll_delta = get_scroll_delta_and_update_state(pointer, &event);
+                    let scroll = get_scroll_delta_and_update_state(pointer, &event);
                     drop(state);
-                    if let Some(scroll_delta) = scroll_delta {
+                    if let Some((scroll_delta, precise)) = scroll {
                         window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
                             position,
                             scroll_delta,
                             modifiers,
+                            precise,
                         )));
                     }
                 }
@@ -2286,12 +2300,16 @@ impl X11ClientState {
                 Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
                     event_loop_token,
+                    ..
                 }),
             ) => {
                 self.loop_handle.remove(event_loop_token);
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
+                let refresh_rate =
+                    query_window_refresh_rate(&self.xcb_connection, self.x_root_index, x_window)
+                        .unwrap_or(refresh_rate);
                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
@@ -2299,44 +2317,19 @@ impl X11ClientState {
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
                     event_loop_token,
+                    last_checked: Instant::now(),
                 });
             }
             (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
+                let refresh_rate =
+                    query_window_refresh_rate(&self.xcb_connection, self.x_root_index, x_window)
+                        .unwrap_or_else(|| {
+                            log::error!(
+                                "Failed to get screen mode info from xrandr, \
+                                defaulting to 60hz refresh rate."
+                            );
+                            Duration::from_micros(1_000_000 / 60)
+                        });
 
                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
@@ -2345,8 +2338,55 @@ impl X11ClientState {
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                     refresh_rate,
                     event_loop_token,
+                    last_checked: Instant::now(),
                 });
             }
+        }
+    }
+
+    fn recheck_refresh_loop(&mut self, x_window: xproto::Window) {
+        let current = match self
+            .windows
+            .get_mut(&x_window)
+            .and_then(|window_ref| window_ref.refresh_state.as_mut())
+        {
+            Some(RefreshState::PeriodicRefresh {
+                refresh_rate,
+                last_checked,
+                ..
+            }) => {
+                if last_checked.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+                *last_checked = Instant::now();
+                *refresh_rate
+            }
+            _ => return,
+        };
+        let Some(new_rate) =
+            query_window_refresh_rate(&self.xcb_connection, self.x_root_index, x_window)
+        else {
+            return;
+        };
+        if current.abs_diff(new_rate) < Duration::from_micros(200) {
+            return;
+        }
+        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+            return;
+        };
+        if let Some(RefreshState::PeriodicRefresh {
+            event_loop_token, ..
+        }) = window_ref.refresh_state.take()
+        {
+            self.loop_handle.remove(event_loop_token);
+        }
+        let event_loop_token = self.start_refresh_loop(x_window, new_rate);
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                refresh_rate: new_rate,
+                event_loop_token,
+                last_checked: Instant::now(),
+            });
         }
     }
 
@@ -2530,10 +2570,84 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
         return Duration::from_millis(16);
     }
 
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
+    let frame = f64::from(mode.htotal) * f64::from(mode.vtotal);
+    let seconds = frame / f64::from(mode.dot_clock);
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Duration::from_millis(16);
+    }
+    let duration = Duration::from_secs_f64(seconds);
+    log::info!(
+        "Refreshing every {:.2}ms ({:.1}Hz)",
+        seconds * 1_000.0,
+        1.0 / seconds
+    );
+    duration
+}
+
+/// Returns the refresh interval of the active XRandR CRTC containing `x_window`'s centre,
+/// falling back to the first active CRTC when window coordinates are outside every CRTC.
+fn query_window_refresh_rate(
+    xcb_connection: &XCBConnection,
+    x_root_index: usize,
+    x_window: xproto::Window,
+) -> Option<Duration> {
+    let root = xcb_connection.setup().roots.get(x_root_index)?.root;
+    let screen_resources = get_reply(
+        || "Failed to get screen resources",
+        xcb_connection.randr_get_screen_resources_current(root),
+    )
+    .log_err()?;
+
+    let centre = xcb_connection
+        .get_geometry(x_window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|geometry| {
+            let origin = xcb_connection
+                .translate_coordinates(x_window, root, 0, 0)
+                .ok()?
+                .reply()
+                .ok()?;
+            Some((
+                i32::from(origin.dst_x) + i32::from(geometry.width) / 2,
+                i32::from(origin.dst_y) + i32::from(geometry.height) / 2,
+            ))
+        });
+
+    let mut first_active = None;
+    for crtc in &screen_resources.crtcs {
+        let Some(crtc_info) = xcb_connection
+            .randr_get_crtc_info(*crtc, screen_resources.config_timestamp)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            continue;
+        };
+        if crtc_info.mode == 0 {
+            continue;
+        }
+        let Some(mode_info) = screen_resources
+            .modes
+            .iter()
+            .find(|mode| mode.id == crtc_info.mode)
+        else {
+            continue;
+        };
+        let interval = mode_refresh_rate(mode_info);
+        first_active.get_or_insert(interval);
+        if let Some((centre_x, centre_y)) = centre {
+            let inside_x = (i32::from(crtc_info.x)
+                ..i32::from(crtc_info.x) + i32::from(crtc_info.width))
+                .contains(&centre_x);
+            let inside_y = (i32::from(crtc_info.y)
+                ..i32::from(crtc_info.y) + i32::from(crtc_info.height))
+                .contains(&centre_y);
+            if inside_x && inside_y {
+                return Some(interval);
+            }
+        }
+    }
+    first_active
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the
@@ -2797,6 +2911,32 @@ fn xdnd_send_status(
     xcb_connection.flush().log_err();
 }
 
+/// Devices with XI1 type `TOUCHPAD` (matching Chromium's `DeviceDataManagerX11::UpdateDeviceList`).
+fn query_touchpad_device_ids(xcb_connection: &XCBConnection) -> HashSet<xinput::DeviceId> {
+    let touchpad_atom = xcb_connection
+        .intern_atom(true, b"TOUCHPAD")
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.atom)
+        .filter(|atom| *atom != 0);
+    let Some(touchpad_atom) = touchpad_atom else {
+        return HashSet::new();
+    };
+    let Some(reply) = xcb_connection
+        .xinput_list_input_devices()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return HashSet::new();
+    };
+    reply
+        .devices
+        .into_iter()
+        .filter(|device| device.device_type == touchpad_atom)
+        .map(|device| u16::from(device.device_id))
+        .collect()
+}
+
 /// Recomputes `pointer_device_states` by querying all pointer devices.
 /// When a device is present in `scroll_values_to_preserve`, its value for `ScrollAxisState.scroll_value` is used.
 fn current_pointer_device_states(
@@ -2808,6 +2948,7 @@ fn current_pointer_device_states(
         xcb_connection.xinput_xi_query_device(XINPUT_ALL_DEVICES),
     )
     .log_err()?;
+    let touchpads = query_touchpad_device_ids(xcb_connection);
 
     let mut pointer_device_states = BTreeMap::new();
     pointer_device_states.extend(
@@ -2842,6 +2983,10 @@ fn current_pointer_device_states(
                         PointerDeviceState {
                             horizontal: horizontal.unwrap_or_else(Default::default),
                             vertical: vertical.unwrap_or_else(Default::default),
+                            is_touchpad: touchpads.contains(&info.deviceid),
+                            is_xwayland_pointer: info.name.starts_with(b"xwayland-pointer"),
+                            recent_fractional_scroll: old_state
+                                .and_then(|state| state.recent_fractional_scroll),
                         },
                     ))
                 }
@@ -2862,9 +3007,11 @@ fn scroll_data_to_axis_state(
     data: &xinput::DeviceClassDataScroll,
     old_axis_state_with_valid_scroll_value: Option<&ScrollAxisState>,
 ) -> ScrollAxisState {
+    let increment = fp3232_to_f32(data.increment);
     ScrollAxisState {
         valuator_number: Some(data.number),
-        multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
+        increment,
+        multiplier: SCROLL_LINES / increment,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
 }
@@ -2880,37 +3027,71 @@ fn reset_all_pointer_device_scroll_positions(
 fn reset_pointer_device_scroll_positions(pointer: &mut PointerDeviceState) {
     pointer.horizontal.scroll_value = None;
     pointer.vertical.scroll_value = None;
+    pointer.recent_fractional_scroll = None;
 }
 
-/// Returns the scroll delta for a smooth scrolling motion event, or `None` if no scroll data is present.
+/// Returns the scroll delta (in lines) and whether it came from a pixel-precise touchpad gesture,
+/// or `None` if no scroll data is present.
 fn get_scroll_delta_and_update_state(
     pointer: &mut PointerDeviceState,
     event: &xinput::MotionEvent,
-) -> Option<Point<f32>> {
-    let delta_x = get_axis_scroll_delta_and_update_state(event, &mut pointer.horizontal);
-    let delta_y = get_axis_scroll_delta_and_update_state(event, &mut pointer.vertical);
+) -> Option<(Point<f32>, bool)> {
+    let (delta_x, frac_x) = get_axis_scroll_delta_and_update_state(event, &mut pointer.horizontal);
+    let (delta_y, frac_y) = get_axis_scroll_delta_and_update_state(event, &mut pointer.vertical);
     if delta_x.is_some() || delta_y.is_some() {
-        Some(Point::new(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0)))
+        let precise = if pointer.is_touchpad {
+            true
+        } else if pointer.is_xwayland_pointer {
+            let now = Instant::now();
+            if frac_x || frac_y {
+                pointer.recent_fractional_scroll = Some(now);
+                true
+            } else {
+                pointer.recent_fractional_scroll.is_some_and(|last| {
+                    now.saturating_duration_since(last) < Duration::from_millis(250)
+                })
+            }
+        } else {
+            false
+        };
+        Some((
+            Point::new(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0)),
+            precise,
+        ))
     } else {
         None
     }
 }
 
+/// Returns `(delta_lines, is_fractional_step)` for one scroll axis.
 fn get_axis_scroll_delta_and_update_state(
     event: &xinput::MotionEvent,
     axis: &mut ScrollAxisState,
-) -> Option<f32> {
-    let axis_index = get_valuator_axis_index(&event.valuator_mask, axis.valuator_number?)?;
+) -> (Option<f32>, bool) {
+    let Some(valuator_number) = axis.valuator_number else {
+        return (None, false);
+    };
+    let Some(axis_index) = get_valuator_axis_index(&event.valuator_mask, valuator_number) else {
+        return (None, false);
+    };
     if let Some(axis_value) = event.axisvalues.get(axis_index) {
         let new_scroll = fp3232_to_f32(*axis_value);
-        let delta_scroll = axis
-            .scroll_value
-            .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
+        let raw_delta = axis.scroll_value.map(|old_scroll| old_scroll - new_scroll);
         axis.scroll_value = Some(new_scroll);
-        delta_scroll
+        let Some(raw_delta) = raw_delta else {
+            return (None, false);
+        };
+        let is_fractional = if axis.increment.abs() > f32::EPSILON && raw_delta.abs() > f32::EPSILON
+        {
+            let ticks = raw_delta / axis.increment;
+            ticks.abs() < 0.98 || (ticks - ticks.round()).abs() > 0.02
+        } else {
+            false
+        };
+        (Some(raw_delta * axis.multiplier), is_fractional)
     } else {
         log::error!("Encountered invalid XInput valuator_mask, scrolling may not work properly.");
-        None
+        (None, false)
     }
 }
 
@@ -2918,6 +3099,7 @@ fn make_scroll_wheel_event(
     position: Point<Pixels>,
     scroll_delta: Point<f32>,
     modifiers: Modifiers,
+    precise: bool,
 ) -> gpui::ScrollEvent {
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
     let delta = if modifiers.shift {
@@ -2928,9 +3110,21 @@ fn make_scroll_wheel_event(
     } else {
         scroll_delta
     };
+    // 20 DIPs per line matches GPUI's standard list line height so native GPUI views keep the same
+    // touchpad scroll speed while embedded Chromium receives exact pixel deltas with no mouse-wheel
+    // stepping animation.
+    const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
+    let delta = if precise {
+        ScrollDelta::Pixels(Point {
+            x: px(delta.x * SCROLL_PIXELS_PER_LINE),
+            y: px(delta.y * SCROLL_PIXELS_PER_LINE),
+        })
+    } else {
+        ScrollDelta::Lines(delta)
+    };
     gpui::ScrollEvent {
         position,
-        delta: ScrollDelta::Lines(delta),
+        delta,
         modifiers,
         touch_phase: TouchPhase::default(),
         source: gpui::ScrollSource::Pointer,
