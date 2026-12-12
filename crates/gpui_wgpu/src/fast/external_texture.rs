@@ -49,6 +49,13 @@ pub(crate) fn optional_device_features(adapter: &wgpu::Adapter) -> wgpu::Feature
     wgpu::Features::empty()
 }
 
+/// External dmabuf textures arrive in `VK_IMAGE_LAYOUT_GENERAL`; in wgpu-hal's
+/// Vulkan layout derivation, combining `COPY_SRC | RESOURCE` maps to `GENERAL`
+/// without triggering a `VK_IMAGE_LAYOUT_UNDEFINED` discard transition.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) const EXTERNAL_TEXTURE_STATE: wgpu::TextureUses =
+    wgpu::TextureUses::COPY_SRC.union(wgpu::TextureUses::RESOURCE);
+
 /// A single-plane dmabuf to import with [`WgpuContext::import_dmabuf`].
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug)]
@@ -151,7 +158,7 @@ impl WgpuContext {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: import.format,
-            usage: wgpu::TextureUses::COPY_SRC,
+            usage: EXTERNAL_TEXTURE_STATE,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
         };
@@ -172,7 +179,9 @@ impl WgpuContext {
             .map_err(|error| anyhow::anyhow!("importing dmabuf: {error}"))?
         };
         // SAFETY: made on this device from `hal_descriptor`; its memory holds the
-        // producer's pixels, so it counts as cleared (wgpu must not zero it).
+        // producer's pixels in GENERAL layout (external queue family), so start
+        // wgpu's tracker in `EXTERNAL_TEXTURE_STATE` (GENERAL) rather than
+        // `UNINITIALIZED` (UNDEFINED, which may discard contents on NVIDIA).
         Ok(unsafe {
             self.device
                 .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
@@ -184,10 +193,10 @@ impl WgpuContext {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: import.format,
-                        usage: wgpu::TextureUsages::COPY_SRC,
+                        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     },
-                    wgpu::TextureUses::UNINITIALIZED,
+                    EXTERNAL_TEXTURE_STATE,
                     true,
                 )
         })
@@ -354,6 +363,163 @@ impl WgpuDynamicTexture {
         Ok(())
     }
 
+    /// Like [`Self::copy_from_textures`], but transfers Vulkan external queue
+    /// family ownership (`VK_QUEUE_FAMILY_FOREIGN_EXT` or `VK_QUEUE_FAMILY_EXTERNAL`)
+    /// around the copy and returns each source to `GENERAL` layout in a single
+    /// queue submission. Use this for textures imported with
+    /// [`WgpuContext::import_dmabuf`].
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn copy_from_external_textures(
+        &self,
+        sources: &[(&wgpu::Texture, Point<DevicePixels>)],
+        wait: bool,
+    ) -> Result<()> {
+        use ash::vk;
+
+        if sources.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.context.device_lost(),
+            "dynamic texture device is lost"
+        );
+        let target = self
+            .context
+            .fast_dynamic_textures
+            .texture(self.texture.id())
+            .context("dynamic texture was removed")?;
+
+        let vulkan_ownership = unsafe {
+            self.context
+                .device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .and_then(|hal_device| {
+                    let external_queue_family = if hal_device
+                        .enabled_device_extensions()
+                        .contains(&ash::ext::queue_family_foreign::NAME)
+                    {
+                        vk::QUEUE_FAMILY_FOREIGN_EXT
+                    } else {
+                        vk::QUEUE_FAMILY_EXTERNAL
+                    };
+                    let mut images = Vec::with_capacity(sources.len());
+                    for (source, _) in sources {
+                        let hal_texture = source.as_hal::<wgpu::hal::api::Vulkan>()?;
+                        images.push(hal_texture.raw_handle());
+                    }
+                    Some((
+                        hal_device.raw_device().clone(),
+                        hal_device.queue_family_index(),
+                        external_queue_family,
+                        images,
+                    ))
+                })
+        };
+
+        let mut copy_encoder =
+            self.context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("external_texture_copy"),
+                });
+        for (source, origin) in sources {
+            anyhow::ensure!(
+                source.format() == self.format(),
+                "source format {:?} differs from the dynamic texture's {:?}",
+                source.format(),
+                self.format()
+            );
+            let (x, y) = (origin.x.0, origin.y.0);
+            let source_x = (-x).max(0) as u32;
+            let source_y = (-y).max(0) as u32;
+            let target_x = x.max(0) as u32;
+            let target_y = y.max(0) as u32;
+            let width = source
+                .width()
+                .saturating_sub(source_x)
+                .min(target.width().saturating_sub(target_x));
+            let height = source
+                .height()
+                .saturating_sub(source_y)
+                .min(target.height().saturating_sub(target_y));
+            if width == 0 || height == 0 {
+                continue;
+            }
+            copy_encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: source_x,
+                        y: source_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: target_x,
+                        y: target_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        let submission = if let Some((raw_device, local_family, external_family, images)) =
+            vulkan_ownership
+        {
+            copy_encoder.transition_resources(
+                std::iter::empty(),
+                sources.iter().map(|(source, _)| wgpu::TextureTransition {
+                    texture: *source,
+                    selector: None,
+                    state: EXTERNAL_TEXTURE_STATE,
+                }),
+            );
+            let acquire = external_ownership_barrier(
+                &self.context.device,
+                &raw_device,
+                &images,
+                external_family,
+                local_family,
+                true,
+            )?;
+            let release = external_ownership_barrier(
+                &self.context.device,
+                &raw_device,
+                &images,
+                local_family,
+                external_family,
+                false,
+            )?;
+            self.context
+                .queue
+                .submit([acquire, copy_encoder.finish(), release])
+        } else {
+            self.context.queue.submit([copy_encoder.finish()])
+        };
+
+        if wait {
+            self.context
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(std::time::Duration::from_millis(500)),
+                })
+                .map_err(|error| anyhow::anyhow!("waiting for the copy: {error}"))?;
+        }
+        Ok(())
+    }
+
     /// Reads the contents back (see [`WgpuContext::read_texture`]): for
     /// pictures of what the texture shows, not per-frame use.
     pub fn read_back(&self) -> Result<Vec<u8>> {
@@ -370,4 +536,220 @@ impl WgpuDynamicTexture {
     pub fn refresh(&self, window: &mut Window) -> Result<()> {
         window.refresh_dynamic_texture(self.texture)
     }
+}
+
+/// Acquires `acquire_tex` from Vulkan external/foreign queue family ownership for sampling by
+/// GPUI's graphics queue, and optionally transitions `release_tex` back to `GENERAL` and releases
+/// it to the external/foreign queue family, all in one non-blocking queue submission.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn acquire_and_release_external_textures(
+    context: &WgpuContext,
+    acquire_tex: &wgpu::Texture,
+    release_tex: Option<&wgpu::Texture>,
+) -> Result<Option<wgpu::SubmissionIndex>> {
+    use ash::vk;
+
+    let vulkan_info = unsafe {
+        context
+            .device
+            .as_hal::<wgpu::hal::api::Vulkan>()
+            .and_then(|hal_device| {
+                let external_family = if hal_device
+                    .enabled_device_extensions()
+                    .contains(&ash::ext::queue_family_foreign::NAME)
+                {
+                    vk::QUEUE_FAMILY_FOREIGN_EXT
+                } else {
+                    vk::QUEUE_FAMILY_EXTERNAL
+                };
+                let acquire_img = acquire_tex.as_hal::<wgpu::hal::api::Vulkan>()?.raw_handle();
+                let release_img = match release_tex {
+                    Some(tex) => Some(tex.as_hal::<wgpu::hal::api::Vulkan>()?.raw_handle()),
+                    None => None,
+                };
+                Some((
+                    hal_device.raw_device().clone(),
+                    hal_device.queue_family_index(),
+                    external_family,
+                    acquire_img,
+                    release_img,
+                ))
+            })
+    };
+    let Some((raw_device, local_family, external_family, acquire_img, release_img)) = vulkan_info
+    else {
+        return Ok(None);
+    };
+
+    let mut buffers = Vec::with_capacity(3);
+    if let (Some(tex), Some(release_img)) = (release_tex, release_img) {
+        let mut transition_enc =
+            context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("external_ring_release_transition"),
+                });
+        transition_enc.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: tex,
+                selector: None,
+                state: EXTERNAL_TEXTURE_STATE,
+            }),
+        );
+        buffers.push(transition_enc.finish());
+
+        let mut release_enc =
+            context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("external_ring_release_barrier"),
+                });
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(release_img)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_queue_family_index(local_family)
+            .dst_queue_family_index(external_family)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
+            .dst_access_mask(vk::AccessFlags::empty());
+        unsafe {
+            release_enc.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+                let hal_encoder =
+                    hal_encoder.context("recording Vulkan external ring release barrier")?;
+                raw_device.cmd_pipeline_barrier(
+                    hal_encoder.raw_handle(),
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    std::slice::from_ref(&barrier),
+                );
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+        buffers.push(release_enc.finish());
+    }
+
+    let mut acquire_enc = context
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("external_ring_acquire_barrier"),
+        });
+    let barrier = vk::ImageMemoryBarrier::default()
+        .image(acquire_img)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .src_queue_family_index(external_family)
+        .dst_queue_family_index(local_family)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ);
+    unsafe {
+        acquire_enc.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+            let hal_encoder =
+                hal_encoder.context("recording Vulkan external ring acquire barrier")?;
+            raw_device.cmd_pipeline_barrier(
+                hal_encoder.raw_handle(),
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                std::slice::from_ref(&barrier),
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+    }
+    buffers.push(acquire_enc.finish());
+
+    let sub = context.queue.submit(buffers);
+    Ok(Some(sub))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn external_ownership_barrier(
+    device: &wgpu::Device,
+    raw_device: &ash::Device,
+    images: &[ash::vk::Image],
+    from_queue_family: u32,
+    to_queue_family: u32,
+    acquire: bool,
+) -> Result<wgpu::CommandBuffer> {
+    use ash::vk;
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some(if acquire {
+            "external_dmabuf_acquire"
+        } else {
+            "external_dmabuf_release"
+        }),
+    });
+    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
+        .iter()
+        .map(|&image| {
+            vk::ImageMemoryBarrier::default()
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_queue_family_index(from_queue_family)
+                .dst_queue_family_index(to_queue_family)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_access_mask(if acquire {
+                    vk::AccessFlags::empty()
+                } else {
+                    vk::AccessFlags::TRANSFER_READ
+                })
+                .dst_access_mask(if acquire {
+                    vk::AccessFlags::TRANSFER_READ
+                } else {
+                    vk::AccessFlags::empty()
+                })
+        })
+        .collect();
+    // Leave layout in GENERAL so wgpu's tracker stays in sync with `EXTERNAL_TEXTURE_STATE`.
+    unsafe {
+        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+            let hal_encoder = hal_encoder.context("recording Vulkan external ownership barrier")?;
+            raw_device.cmd_pipeline_barrier(
+                hal_encoder.raw_handle(),
+                if acquire {
+                    vk::PipelineStageFlags::TOP_OF_PIPE
+                } else {
+                    vk::PipelineStageFlags::TRANSFER
+                },
+                if acquire {
+                    vk::PipelineStageFlags::TRANSFER
+                } else {
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE
+                },
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+    }
+    Ok(encoder.finish())
 }

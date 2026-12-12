@@ -7,7 +7,7 @@ use gpui::{AtlasTextureId, LayerFrame, Scene};
 /// Three RGBA32Float texels per padding edge: bounds, horizontal radii and
 /// vertical radii. Texture transport also works on WebGL without storage buffers.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Clip {
     bounds: [f32; 4],
     horizontal: [f32; 4],
@@ -59,6 +59,34 @@ pub(crate) fn headless_instance() -> wgpu::Instance {
 pub(crate) struct Bindings {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) unmasked: wgpu::BindGroup,
+}
+
+/// Caches the most recent frame's rounded-clip texture, uniform buffer, and
+/// bind group so static window chrome avoids allocating and destroying GPU
+/// objects on every animation frame.
+#[derive(Default)]
+pub(crate) struct ClipSetCache {
+    cached: std::cell::RefCell<Option<(Vec<Vec<Clip>>, wgpu::BindGroup, u32)>>,
+}
+
+impl ClipSetCache {
+    pub(crate) fn get_or_build(
+        &self,
+        bindings: &Bindings,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sets: &[Vec<Clip>],
+    ) -> (wgpu::BindGroup, u32) {
+        let mut cached = self.cached.borrow_mut();
+        if let Some((cached_sets, group, alignment)) = cached.as_ref()
+            && cached_sets.as_slice() == sets
+        {
+            return (group.clone(), *alignment);
+        }
+        let (group, alignment) = bindings.clip_sets(device, queue, sets);
+        *cached = Some((sets.to_vec(), group.clone(), alignment));
+        (group, alignment)
+    }
 }
 
 impl Bindings {

@@ -63,6 +63,7 @@ pub(crate) struct FrameState {
     pub(crate) bind_groups: BindGroupCache,
     pub(crate) globals: UploadedGlobals,
     pub(crate) layers: TileCache,
+    pub(crate) clip_sets: crate::fast::rounded_clip::ClipSetCache,
     vertices: Vec<PathRasterizationVertex>,
     sprites: Vec<PathSprite>,
     path_batches: Vec<PathBatch>,
@@ -838,7 +839,8 @@ pub(crate) fn draw_scene(
         &mut clip_sets,
     );
     let clip_data = (!clip_sets.is_empty()).then(|| {
-        target.bind_group_layouts.fast_rounded_clip.clip_sets(
+        state.clip_sets.get_or_build(
+            &target.bind_group_layouts.fast_rounded_clip,
             target.device,
             target.queue,
             &clip_sets,
@@ -1112,9 +1114,9 @@ fn rasterize_group(
     let Some(path_intermediate_view) = targets.intermediate else {
         return false;
     };
-    let (target_view, resolve_target) = match targets.msaa {
-        Some(msaa_view) => (msaa_view, Some(path_intermediate_view)),
-        None => (path_intermediate_view, None),
+    let (target_view, resolve_target, store) = match targets.msaa {
+        Some(msaa_view) => (msaa_view, Some(path_intermediate_view), wgpu::StoreOp::Discard),
+        None => (path_intermediate_view, None, wgpu::StoreOp::Store),
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("path_rasterization_pass"),
@@ -1123,7 +1125,7 @@ fn rasterize_group(
             resolve_target,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
+                store,
             },
             depth_slice: None,
         })],

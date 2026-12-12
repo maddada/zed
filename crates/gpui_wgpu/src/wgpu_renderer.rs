@@ -248,6 +248,9 @@ enum RendererState {
     Released,
 }
 
+#[cfg(not(target_family = "wasm"))]
+use crate::fast::async_present::{AsyncPresenter, PendingPresent, present_after_wait};
+
 pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
@@ -255,6 +258,9 @@ pub struct WgpuRenderer {
     /// Compositor GPU hint for adapter selection (unused on WASM).
     #[allow(dead_code)]
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    /// Declared before `state` so any in-flight present drains and joins before `surface` drops.
+    #[cfg(not(target_family = "wasm"))]
+    async_presenter: Option<AsyncPresenter>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
     pub(crate) atlas: Arc<WgpuAtlas>,
@@ -272,6 +278,13 @@ pub struct WgpuRenderer {
 }
 
 impl WgpuRenderer {
+    fn wait_pending_present(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(presenter) = &mut self.async_presenter {
+            presenter.wait_idle();
+        }
+    }
+
     fn core(&self) -> Option<&WgpuRendererCore> {
         match &self.state {
             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
@@ -477,16 +490,17 @@ impl WgpuRenderer {
             );
         }
 
+        let present_mode = config
+            .preferred_present_mode
+            .filter(|mode| surface_caps.present_modes.contains(mode))
+            .unwrap_or(wgpu::PresentMode::Fifo);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
@@ -520,6 +534,8 @@ impl WgpuRenderer {
         Ok(Self {
             context: gpu_context,
             compositor_gpu,
+            #[cfg(not(target_family = "wasm"))]
+            async_presenter: None,
             state: RendererState::Ready { surface, core },
             surface_config,
             atlas,
@@ -1044,6 +1060,7 @@ impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        self.wait_pending_present();
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
 
@@ -1103,6 +1120,7 @@ impl WgpuRenderer {
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        self.wait_pending_present();
         let new_alpha_mode = if transparent {
             self.transparent_alpha_mode
         } else {
@@ -1208,6 +1226,8 @@ impl WgpuRenderer {
         // Android background/rotation transitions).  Attempting to acquire
         // a texture from an unconfigured surface can block indefinitely on
         // some drivers (Adreno).
+        self.wait_pending_present();
+
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
@@ -1282,19 +1302,33 @@ impl WgpuRenderer {
                 return false;
             }
         };
-
         const NVIDIA_VENDOR_ID: u32 = 0x10de;
-        if self.presents_through_xwayland
-            && core.adapter_info.vendor == NVIDIA_VENDOR_ID
-            && let Err(error) = core.resources.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(std::time::Duration::from_millis(100)),
-            })
-        {
-            log::warn!("Waiting for the frame before presenting it failed: {error:?}");
+        let sync_xwayland_nvidia =
+            self.presents_through_xwayland && core.adapter_info.vendor == NVIDIA_VENDOR_ID;
+        #[cfg(not(target_family = "wasm"))]
+        if sync_xwayland_nvidia {
+            let job = PendingPresent {
+                device: Arc::clone(&core.resources.device),
+                queue: Arc::clone(&core.resources.queue),
+                submission,
+                frame,
+            };
+            if self.async_presenter.is_none() {
+                self.async_presenter = AsyncPresenter::new();
+            }
+            if let Some(presenter) = self.async_presenter.as_mut() {
+                presenter.submit(job);
+            } else {
+                present_after_wait(job);
+            }
+        } else {
+            core.resources.queue.present(frame);
         }
-
-        core.resources.queue.present(frame);
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (submission, sync_xwayland_nvidia);
+            core.resources.queue.present(frame);
+        }
         true
     }
 }
@@ -2215,6 +2249,7 @@ impl WgpuRenderer {
     /// (e.g. Android `TerminateWindow`) but you intend to re-create the
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
+        self.wait_pending_present();
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { core, surface } => {
                 drop(surface);
@@ -2243,6 +2278,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         instance: &wgpu::Instance,
     ) -> anyhow::Result<()> {
+        self.wait_pending_present();
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -2301,6 +2337,11 @@ impl WgpuRenderer {
     pub fn destroy(&mut self) {
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
+        self.wait_pending_present();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.async_presenter = None;
+        }
         self.state = RendererState::Released;
     }
 
@@ -2327,6 +2368,7 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        self.wait_pending_present();
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
 
         // Check if another window already recovered the context

@@ -7,10 +7,14 @@
 //! call to it. The logic itself — data structures, algorithms, bookkeeping,
 //! tests — is written here, one file per topic.
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod async_present;
 pub(crate) mod atlas;
 pub(crate) mod bind_groups;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod composition;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) mod dmabuf_copier;
 pub(crate) mod dynamic_textures;
 pub(crate) mod external_texture;
 pub(crate) mod frame;

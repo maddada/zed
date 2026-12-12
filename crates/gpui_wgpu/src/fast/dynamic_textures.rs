@@ -98,6 +98,32 @@ impl WgpuContext {
             size,
         })
     }
+
+    /// Wraps an already-allocated texture on this context's device (such as an imported dmabuf
+    /// from [`WgpuContext::import_dmabuf`]) as a [`WgpuDynamicTexture`] sampled directly by
+    /// GPUI's sprite pipeline.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn wrap_external_dynamic_texture(
+        &self,
+        target: wgpu::Texture,
+    ) -> Result<WgpuDynamicTexture> {
+        anyhow::ensure!(!self.device_lost(), "dynamic texture device is lost");
+        let size = Size {
+            width: DevicePixels(target.width() as i32),
+            height: DevicePixels(target.height() as i32),
+        };
+        let texture = DynamicTexture::new_gpu(size)?;
+        let view = target.create_view(&Default::default());
+        self.fast_dynamic_textures
+            .0
+            .lock()
+            .insert(texture.id(), (target, view));
+        Ok(WgpuDynamicTexture {
+            context: self.clone(),
+            texture,
+            size,
+        })
+    }
 }
 
 impl WgpuDynamicTexture {
