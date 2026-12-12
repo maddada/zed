@@ -1389,7 +1389,13 @@ pub(crate) struct InputRateTracker {
     inputs_per_second: u32,
     sustain_until: Instant,
     sustain_duration: Duration,
+    scrolling_until: Instant,
 }
+
+/// How long after the last scroll wheel event an inactive window keeps drawing at
+/// full rate, long enough to cover smooth-scroll animations that finish after the
+/// last notch.
+const INACTIVE_SCROLL_SUSTAIN: Duration = Duration::from_millis(500);
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
 
@@ -1459,6 +1465,7 @@ impl Default for InputRateTracker {
             inputs_per_second: 60,
             sustain_until: Instant::now(),
             sustain_duration: Duration::from_secs(1),
+            scrolling_until: Instant::now(),
         }
     }
 }
@@ -1477,6 +1484,18 @@ impl InputRateTracker {
 
     pub fn is_high_rate(&self) -> bool {
         Instant::now() < self.sustain_until
+    }
+
+    /// Scrolling an inactive window lifts its inactive frame limit. Scroll events are
+    /// counted whether or not they invalidate the window: content such as an
+    /// offscreen web page scrolls in another process and redraws when its frames
+    /// arrive, and a mouse wheel's notches never reach the high-rate threshold.
+    pub fn record_scroll(&mut self) {
+        self.scrolling_until = Instant::now() + INACTIVE_SCROLL_SUSTAIN;
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        Instant::now() < self.scrolling_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -2001,6 +2020,7 @@ impl Window {
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let scrolling = input_rate_tracker.borrow().is_scrolling();
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_frame_demand = invalidator.is_dirty()
                     || force_render
@@ -2011,7 +2031,7 @@ impl Window {
 
                 let should_throttle = !request_frame_options.require_presentation;
                 let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                    should_throttle && !active.get() && !high_rate_input && !scrolling;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -6589,6 +6609,9 @@ impl Window {
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
             self.input_rate_tracker.borrow_mut().record_input();
+        }
+        if matches!(event, PlatformInput::Scroll(_)) {
+            self.input_rate_tracker.borrow_mut().record_scroll();
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
