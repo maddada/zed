@@ -760,6 +760,13 @@ impl Interactivity {
         self.tooltip_show_delay = Some(delay);
     }
 
+    /// Ghostex: a press on this element leaves its tooltip as it is, for a trigger whose press
+    /// does nothing (an info icon). Other triggers dismiss their tooltip on press.
+    /// The imperative API equivalent to [`StatefulInteractiveElement::tooltip_stays_on_press`].
+    pub fn tooltip_stays_on_press(&mut self) {
+        self.tooltip_stays_on_press = true;
+    }
+
     /// Block the mouse from all interactions with elements behind this element's hitbox. Typically
     /// `block_mouse_except_scroll` should be preferred.
     ///
@@ -1760,6 +1767,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self.interactivity().tooltip_show_delay(delay);
         self
     }
+
+    /// Ghostex: a press on this element leaves its tooltip as it is (an info icon, whose press
+    /// does nothing). The fluent API equivalent to [`Interactivity::tooltip_stays_on_press`].
+    fn tooltip_stays_on_press(mut self) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().tooltip_stays_on_press();
+        self
+    }
 }
 
 pub(crate) type MouseDownListener =
@@ -2258,6 +2275,7 @@ pub struct Interactivity {
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: crate::fast::interactivity::Rare<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
+    pub(crate) tooltip_stays_on_press: bool,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
@@ -3299,19 +3317,22 @@ impl Interactivity {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
                 // Use bounds instead of testing hitbox since this is called during prepaint.
+                // A trigger whose tooltip stays on press counts as hovered while it is held.
+                let stays_on_press = self.tooltip_stays_on_press;
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_bounds = hitbox.bounds;
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
-                            && pending_mouse_down.borrow().is_none()
+                            && (stays_on_press || pending_mouse_down.borrow().is_none())
                             && source_bounds.contains(&window.mouse_position())
                     }
                 });
                 let check_is_hovered = Rc::new({
                     let hitbox = hitbox.clone();
                     move |window: &Window| {
-                        pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
+                        (stays_on_press || pending_mouse_down.borrow().is_none())
+                            && hitbox.is_hovered(window)
                     }
                 });
                 register_tooltip_mouse_handlers(
@@ -3322,6 +3343,7 @@ impl Interactivity {
                     check_is_hovered_during_prepaint,
                     long_press_tooltip_active,
                     self.tooltip_show_delay,
+                    stays_on_press,
                     window,
                 );
             }
@@ -3823,6 +3845,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Rc<Cell<bool>>,
     show_delay: Option<Duration>,
+    stays_on_press: bool,
     window: &mut Window,
 ) {
     let current_view = window.current_view();
@@ -3854,6 +3877,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
         let check_is_hovered = check_is_hovered.clone();
         move |_: &MouseDownEvent, phase, window: &mut Window, _cx| {
             if tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+                return;
+            }
+            if stays_on_press && check_is_hovered(window) {
                 return;
             }
             // The capture phase runs even when the trigger's own handler stops the press from
