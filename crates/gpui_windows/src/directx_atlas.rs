@@ -51,6 +51,9 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
+        if let Some(dynamic) = gpui::DynamicTextureId::from_atlas_texture_id(id) {
+            return crate::fast::dynamic_textures::view(dynamic);
+        }
         let lock = self.0.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())

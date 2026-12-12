@@ -169,6 +169,7 @@ impl DirectXRenderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
+        crate::fast::dynamic_textures::set_device(&devices.device, &devices.device_context);
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
@@ -306,6 +307,7 @@ impl DirectXRenderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Recreating DirectX devices")?;
+        crate::fast::dynamic_textures::set_device(&devices.device, &devices.device_context);
         let resources = DirectXResources::new(
             &devices,
             self.width,
