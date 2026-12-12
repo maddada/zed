@@ -119,7 +119,7 @@ impl CopierDevice {
         }
 
         let has_foreign = has_ext(ash::ext::queue_family_foreign::NAME);
-        let mut enabled_extensions: Vec<*const i8> =
+        let mut enabled_extensions: Vec<*const std::ffi::c_char> =
             required.iter().map(|name| name.as_ptr()).collect();
         if has_foreign {
             enabled_extensions.push(ash::ext::queue_family_foreign::NAME.as_ptr());
