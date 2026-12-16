@@ -21,6 +21,14 @@ pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
 
+/// Moves the running X11 client to a new UI scale; see [`gpui_linux::set_x11_scale_factor`].
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos"),
+    feature = "x11"
+))]
+pub use gpui_linux::set_x11_scale_factor;
+
 /// Returns a Linux app that may switch among `allowed_modes`.
 ///
 /// It starts windowed in the process's own environment, or headless if that names no allowed
