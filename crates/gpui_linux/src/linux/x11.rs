@@ -5,6 +5,7 @@ mod event;
 mod window;
 mod xim_handler;
 
+pub use client::set_x11_scale_factor;
 pub(crate) use client::*;
 pub(crate) use clipboard::wait_for_clipboard_handovers;
 pub(crate) use display::*;

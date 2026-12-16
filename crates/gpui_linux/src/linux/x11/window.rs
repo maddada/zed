@@ -1089,6 +1089,34 @@ impl X11WindowStatePtr {
     }
 }
 
+impl X11WindowStatePtr {
+    /// Lays the window out again at a new scale (`set_x11_scale_factor`). The X window keeps its
+    /// size in device pixels, as it would if the window manager left it alone, so its logical size
+    /// changes and GPUI hears of it through the resize callback.
+    pub(crate) fn set_scale_factor(&self, scale_factor: f32) {
+        let (content_size, scale_factor) = {
+            let mut state = self.state.borrow_mut();
+            let previous = state.scale_factor;
+            if (previous - scale_factor).abs() < f32::EPSILON {
+                return;
+            }
+            state.bounds = state
+                .bounds
+                .map(|value| px(f32::from(value) * previous / scale_factor));
+            state.scale_factor = scale_factor;
+            if let Some(display) =
+                X11Display::new(&self.xcb, scale_factor, state.x_screen_index).log_err()
+            {
+                state.display = Rc::new(display);
+            }
+            (state.content_size(), scale_factor)
+        };
+        if let Some(fun) = self.callbacks.borrow_mut().resize.as_mut() {
+            fun(content_size, scale_factor);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 const APP_FRAME_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
 /// A window manager that keeps forcing its frame wins after this many restores, so the app is never

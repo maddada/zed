@@ -638,8 +638,54 @@ impl X11Connection {
         connection.register_sources(&handle, background_executor)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
+        CURRENT_X11_CLIENT.with(|current| {
+            *current.borrow_mut() = connection.0.0.borrow().this.clone().0;
+        });
         Ok(connection)
     }
+}
+
+thread_local! {
+    /// The X11 client of this (the main) thread, for [`set_x11_scale_factor`].
+    static CURRENT_X11_CLIENT: RefCell<Weak<RefCell<X11ClientState>>> = RefCell::new(Weak::new());
+}
+
+/// Moves the running X11 client to a new UI scale: every open window keeps its size in device
+/// pixels and is laid out again at `scale_factor`, and windows opened later use it too. Returns
+/// whether an X11 client was running on this thread to take it. Call it on the main thread.
+///
+/// The scale is otherwise read once when the client starts (`GPUI_X11_SCALE_FACTOR`, XSETTINGS,
+/// `Xft.dpi`), and X11 has no per-window scale event, so an app that follows the desktop's scale
+/// (a monitor with another scale, a new primary monitor) watches for the change itself and
+/// passes the new scale here.
+pub fn set_x11_scale_factor(scale_factor: f32) -> bool {
+    if !valid_scale_factor(scale_factor) {
+        return false;
+    }
+    let Some(client) = CURRENT_X11_CLIENT.with(|current| current.borrow().upgrade()) else {
+        return false;
+    };
+    let windows = {
+        let mut state = client.borrow_mut();
+        if (state.scale_factor - scale_factor).abs() < f32::EPSILON {
+            return true;
+        }
+        log::info!(
+            "X11 scale factor changed from {} to {}",
+            state.scale_factor,
+            scale_factor
+        );
+        state.scale_factor = scale_factor;
+        state
+            .windows
+            .values()
+            .map(|window_ref| window_ref.window.clone())
+            .collect::<Vec<_>>()
+    };
+    for window in windows {
+        window.set_scale_factor(scale_factor);
+    }
+    true
 }
 
 #[derive(Clone)]
