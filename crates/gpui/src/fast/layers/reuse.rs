@@ -96,6 +96,14 @@ pub(crate) fn carry_prepaint_records(
         next.tooltip_requests
             .extend(requests.iter_mut().map(|request| request.take()));
     }
+    // Ghostex: what the range drew over native views (`Window::cover_native_views`), moved with it.
+    next.native_view_covers.extend(
+        rendered.native_view_covers
+            [range.start.native_view_covers_index..range.end.native_view_covers_index]
+            .iter()
+            .map(|cover| (*cover + delta).intersect(&viewport))
+            .filter(|cover| !cover.is_empty()),
+    );
     if element_states {
         next.accessed_element_states.extend(
             rendered.accessed_element_states[range.start.accessed_element_states_index

@@ -77,6 +77,28 @@ impl Window {
         self.next_frame.native_occlusions.push(bounds);
     }
 
+    /// Records `bounds` (window coordinates) as drawn over any native child view under it in the
+    /// frame being drawn, so the app can step those views aside for it (the desktop shows a web
+    /// page's latest picture instead). Called from prepaint, like a hitbox, and kept with the
+    /// element's prepaint records, so a cached view that is reused from the last frame (and its
+    /// deferred overlays) keeps covering the views without running its prepaint again.
+    ///
+    /// CDXC:CefRuntime 2026-12-17 WHY: menus and popovers mark the pages under them from their
+    /// prepaint (`page_cover()` in the desktop). The marks lived in an app-side list, which a
+    /// cached view reused from the last frame never filled, so a page showed again over a menu
+    /// whenever the view around it was not redrawn (#1692, Catch up over a Files page; the user
+    /// asked for the window-wide fix, Q1755). Recording them here carries them with the reuse.
+    pub fn cover_native_views(&mut self, bounds: Bounds<Pixels>) {
+        self.invalidator.debug_assert_prepaint();
+        self.next_frame.native_view_covers.push(bounds);
+    }
+
+    /// The regions drawn over native child views in the frame being drawn
+    /// ([`Window::cover_native_views`]); complete once prepaint is done, so read it in paint.
+    pub fn native_view_covers(&self) -> &[Bounds<Pixels>] {
+        &self.next_frame.native_view_covers
+    }
+
     /// The regions native child views cover: the ones the frame being drawn has recorded so far,
     /// or the last frame's until it records one, so an overlay laid out early in a frame sees
     /// them too. That keeps the regions one frame longer than the views themselves; the next

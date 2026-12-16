@@ -1079,6 +1079,8 @@ pub(crate) struct Frame {
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     /// Regions native child views cover this frame; see `Window::occlude_native_region`.
     pub(crate) native_occlusions: Vec<Bounds<Pixels>>,
+    /// Regions drawn over native child views this frame; see `Window::cover_native_views`.
+    pub(crate) native_view_covers: Vec<Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1096,6 +1098,7 @@ pub(crate) struct PrepaintStateIndex {
     pub(crate) hitboxes_index: usize,
     pub(crate) tooltips_index: usize,
     pub(crate) native_occlusions_index: usize,
+    pub(crate) native_view_covers_index: usize,
     pub(crate) deferred_draws_index: usize,
     pub(crate) dispatch_tree_index: usize,
     pub(crate) accessed_element_states_index: usize,
@@ -1141,6 +1144,7 @@ impl Frame {
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             native_occlusions: Vec::new(),
+            native_view_covers: Vec::new(),
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
@@ -1169,6 +1173,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.native_occlusions.clear();
+        self.native_view_covers.clear();
         self.hitboxes.clear();
         crate::fast::composition::SurfaceInput::clear(&mut self.fast_composition_input);
         self.window_control_hitboxes.clear();
@@ -4704,6 +4709,7 @@ impl Window {
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             native_occlusions_index: self.next_frame.native_occlusions.len(),
+            native_view_covers_index: self.next_frame.native_view_covers.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -4728,6 +4734,12 @@ impl Window {
         self.next_frame.native_occlusions.extend(
             self.rendered_frame.native_occlusions
                 [range.start.native_occlusions_index..range.end.native_occlusions_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.native_view_covers.extend(
+            self.rendered_frame.native_view_covers
+                [range.start.native_view_covers_index..range.end.native_view_covers_index]
                 .iter()
                 .cloned(),
         );
@@ -4972,6 +4984,12 @@ impl Window {
             self.next_frame
                 .tooltip_requests
                 .truncate(index.tooltips_index);
+            self.next_frame
+                .native_occlusions
+                .truncate(index.native_occlusions_index);
+            self.next_frame
+                .native_view_covers
+                .truncate(index.native_view_covers_index);
             self.next_frame
                 .deferred_draws
                 .truncate(index.deferred_draws_index);
