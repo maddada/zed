@@ -801,6 +801,12 @@ impl Window {
                 .iter()
                 .cloned(),
         );
+        self.next_frame.native_view_covers.extend(
+            self.rendered_frame.native_view_covers
+                [range.start.native_view_covers_index..range.end.native_view_covers_index]
+                .iter()
+                .cloned(),
+        );
         let removed_states = copy_splice_state_accesses(
             self,
             range.start.accessed_element_states_index..range.end.accessed_element_states_index,
