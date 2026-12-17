@@ -190,6 +190,15 @@ impl AsyncApp {
         lock.update(f)
     }
 
+    /// Whether the app is borrowed right now, as it is when a platform callback (a Windows
+    /// `WM_NCHITTEST` or `WM_PAINT` sent synchronously by a Win32 call made inside an update)
+    /// runs re-entrantly inside another update. False once the app has been released.
+    pub(crate) fn is_app_borrowed(&self) -> bool {
+        self.app
+            .upgrade()
+            .is_some_and(|app| app.app.try_borrow_mut().is_err())
+    }
+
     /// Like [`Self::update`], but returns `None` instead of panicking when the app has been
     /// released or is already borrowed, as it is when a platform callback runs re-entrantly
     /// inside another update.
