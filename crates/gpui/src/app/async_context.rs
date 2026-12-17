@@ -190,9 +190,6 @@ impl AsyncApp {
         lock.update(f)
     }
 
-    /// Like [`Self::update`], but returns `None` instead of panicking when the app has been
-    /// released or is already borrowed, as it is when a platform callback runs re-entrantly
-    /// inside another update.
     /// Whether the app is borrowed right now, as it is when a platform callback (a Windows
     /// `WM_NCHITTEST` or `WM_PAINT` sent synchronously by a Win32 call made inside an update)
     /// runs re-entrantly inside another update. False once the app has been released.
@@ -202,6 +199,9 @@ impl AsyncApp {
             .is_some_and(|app| app.app.try_borrow_mut().is_err())
     }
 
+    /// Like [`Self::update`], but returns `None` instead of panicking when the app has been
+    /// released or is already borrowed, as it is when a platform callback runs re-entrantly
+    /// inside another update.
     pub(crate) fn try_update<R>(&self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
         let app = self.app.upgrade()?;
         let mut lock = app.try_borrow_mut().ok()?;
