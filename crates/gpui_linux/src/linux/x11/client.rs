@@ -533,15 +533,8 @@ impl X11Connection {
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_state = xkb_state_from_device(&xkb_context, &xcb_connection, xkb_device_id)
+            .context("Failed to read the X11 keyboard map")?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let layout_name = xkb_state
@@ -1251,18 +1244,19 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
+                // An X server that is going away (Xwayland aborting under its compositor) sends
+                // a keymap change and then fails the keymap request; keep the old keymap so the
+                // event loop goes on to see the closed connection and quit.
+                let xkb_state = match xkb_state_from_device(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                ) {
+                    Ok(xkb_state) => xkb_state,
+                    Err(error) => {
+                        log::warn!("keeping the previous X11 keyboard map: {error:#}");
+                        return None;
+                    }
                 };
                 state.xkb = xkb_state;
                 drop(state);
@@ -3452,6 +3446,34 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
 }
 
 #[inline]
+/// Reads the keyboard map of an X11 keyboard device into a new xkb state.
+///
+/// libxkbcommon-x11 returns null when the X server fails the request, and the `xkbcommon`
+/// wrappers don't check for it: building a state from a null keymap dereferences it.
+fn xkb_state_from_device(
+    context: &xkbc::Context,
+    connection: &XCBConnection,
+    device_id: i32,
+) -> anyhow::Result<xkbc::State> {
+    anyhow::ensure!(device_id >= 0, "the X server reported no core keyboard");
+    let keymap = xkbc::x11::keymap_new_from_device(
+        context,
+        connection,
+        device_id,
+        xkbc::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    anyhow::ensure!(
+        !keymap.get_raw_ptr().is_null(),
+        "the X server did not return the keyboard map of device {device_id}"
+    );
+    let state = xkbc::x11::state_new_from_device(&keymap, connection, device_id);
+    anyhow::ensure!(
+        !state.get_raw_ptr().is_null(),
+        "the X server did not return the keyboard state of device {device_id}"
+    );
+    Ok(state)
+}
+
 fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -> xkbc::State {
     let keymap = xkb.get_keymap();
     let mut key_event_state = xkbc::State::new(&keymap);
