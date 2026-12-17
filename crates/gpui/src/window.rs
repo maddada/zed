@@ -2006,6 +2006,21 @@ impl Window {
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
                 }
+                // A Win32 call made inside an App update (`DestroyWindow` closing a
+                // browser, `SetWindowPos` placing a popup) can send `WM_PAINT` before it
+                // returns, outside any draw but with App still borrowed. Every App access
+                // below then failed with "RefCell already borrowed": the paint was already
+                // validated, so the frame and any next-frame callbacks taken for it were
+                // lost. Defer like a re-entrant draw, and wake the platform so the frame
+                // is retried once the update has returned.
+                if cx.is_app_borrowed() {
+                    log::debug!("deferring window draw request while App is borrowed");
+                    deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
+                    #[cfg(feature = "profiler")]
+                    profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
+                    return;
+                }
                 // Take the deferred flag first: `||` short-circuits, and leaving
                 // the flag set when this request already forces a render would
                 // force a second, redundant render on the next frame.
@@ -2387,6 +2402,12 @@ impl Window {
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
             Box::new(move |position| {
+                // Windows sends `WM_NCHITTEST` synchronously from Win32 calls made inside
+                // an App update, when the frame can't be read; answer "no window control"
+                // (plain client area) for that one message instead of logging an error.
+                if cx.is_app_borrowed() {
+                    return None;
+                }
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         let hit_test = window.rendered_frame.hit_test(position);
@@ -8935,6 +8956,28 @@ mod tests {
         }
         cx.run_until_parked();
         assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
+    }
+
+    #[gpui::test]
+    fn test_frame_request_while_app_borrowed_is_deferred(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform_window = cx.test_window(window.into());
+        let ran = Rc::new(Cell::new(false));
+        window
+            .update(cx, |_, window, _| {
+                let ran = ran.clone();
+                window.on_next_frame(move |_, _| ran.set(true));
+            })
+            .expect("window exists");
+        let wakes_before = platform_window.frame_wake_count();
+        {
+            let _app = cx.app.borrow_mut();
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+        }
+        assert!(!ran.get());
+        assert!(platform_window.frame_wake_count() > wakes_before);
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert!(ran.get());
     }
 
     #[cfg(feature = "profiler")]
