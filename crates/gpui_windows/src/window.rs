@@ -639,6 +639,16 @@ impl WindowsWindow {
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
         let appearance = system_appearance().unwrap_or_default();
+        // Ghostex (#1838): the window is created where it will open, in that display's own device
+        // pixels. Created at `CW_USEDEFAULT` it was born on the primary monitor at that monitor's
+        // DPI, and the `SetWindowPlacement` below then moved it to a display with another scale.
+        // Windows answers that move with `WM_DPICHANGED`, whose suggested rect is the placement
+        // (already in the target display's pixels) scaled again by the DPI ratio, and the handler
+        // applies it: a popup opened from a 100% monitor while the primary was at 125% came out at
+        // 80% of its size, its content laid out at full size and cut at the right and bottom. Born
+        // on its display the window never changes DPI on the way to its placement.
+        let initial_rect = initial_bounds_for_display(display, params.bounds)
+            .to_device_pixels(display.scale_factor());
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -668,10 +678,10 @@ impl WindowsWindow {
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                initial_rect.origin.x.0,
+                initial_rect.origin.y.0,
+                initial_rect.size.width.0,
+                initial_rect.size.height.0,
                 native_owner_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -1896,22 +1906,26 @@ fn retrieve_window_placement(
         ..Default::default()
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
-    // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
-        initial_bounds
-    } else {
-        display.default_bounds()
-    };
+    let bounds = initial_bounds_for_display(display, initial_bounds);
     // `bounds` is expressed in logical pixels for `display`, so it must be converted
-    // to device pixels using that display's own scale factor. The window's current
-    // scale factor can't be used here: `CreateWindowExW` was called with
-    // `CW_USEDEFAULT`, so at this point the window may still be sitting on whichever
-    // monitor Windows picked by default, which can have a different DPI than `display`
-    // and would otherwise throw off the physical position (e.g. leaving the window
-    // partially off-screen when moved to a monitor with a different scale factor).
+    // to device pixels using that display's own scale factor, the one the window was
+    // created at (see `WindowsWindow::new`).
     let bounds = bounds.to_device_pixels(display.scale_factor());
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
+}
+
+/// A new window's bounds, in `display`'s logical pixels: the requested ones, or the display's
+/// default spot when their centre is not on it.
+fn initial_bounds_for_display(
+    display: WindowsDisplay,
+    requested: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    if display.check_given_bounds(requested) {
+        requested
+    } else {
+        display.default_bounds()
+    }
 }
 
 /// Ghostex: blurs the window's whole rectangle with the system acrylic (DWMSBT_TRANSIENTWINDOW)
