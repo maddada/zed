@@ -13,14 +13,33 @@ fn main() {
         #[cfg(not(debug_assertions))]
         compile_shaders();
     }
+    cross_compile_shaders();
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+/// CDXC:Build 2026-12-19 WHY: a Windows binary cross-compiled on another host (Ghostex builds it
+/// on Linux with cargo-xwin and runs it in a VM) embeds compiled shaders just like one built on
+/// Windows, but this host has no fxc.exe and no Windows registry to find one. So the target, not
+/// the host, decides: a release Windows target compiles them with the fxc-compatible program
+/// `GPUI_FXC_PATH` names (it takes fxc's `/T /E /Fh /Vn /O3 <file>`). Building on Windows is unchanged.
+#[cfg(not(target_os = "windows"))]
+fn cross_compile_shaders() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
+    {
+        println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
+        shader_compilation::compile_shaders();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cross_compile_shaders() {}
+
+#[cfg(any(not(target_os = "windows"), not(debug_assertions)))]
 mod shader_compilation {
     use std::{
         fs,
         io::Write,
-        path::{Path, PathBuf},
+        path::Path,
         process::{self, Command},
     };
 
@@ -62,9 +81,10 @@ mod shader_compilation {
     }
 
     /// Locate `binary` in the newest installed Windows SDK.
+    #[cfg(target_os = "windows")]
     pub fn find_latest_windows_sdk_binary(
         binary: &str,
-    ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
         let key = windows_registry::LOCAL_MACHINE
             .open("SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft SDKs\\Windows\\v10.0")?;
 
@@ -113,22 +133,27 @@ mod shader_compilation {
             return path;
         }
 
-        // Try to find in PATH
-        // NOTE: This has to be `where.exe` on Windows, not `where`, it must be ended with `.exe`
-        if let Ok(output) = std::process::Command::new("where.exe")
-            .arg("fxc.exe")
-            .output()
-            && output.status.success()
+        #[cfg(target_os = "windows")]
         {
-            let path = String::from_utf8_lossy(&output.stdout);
-            return path.trim().to_string();
+            // Try to find in PATH
+            // NOTE: This has to be `where.exe` on Windows, not `where`, it must be ended with `.exe`
+            if let Ok(output) = std::process::Command::new("where.exe")
+                .arg("fxc.exe")
+                .output()
+                && output.status.success()
+            {
+                let path = String::from_utf8_lossy(&output.stdout);
+                return path.trim().to_string();
+            }
+
+            if let Ok(Some(path)) = find_latest_windows_sdk_binary("fxc.exe") {
+                return path.to_string_lossy().into_owned();
+            }
         }
 
-        if let Ok(Some(path)) = find_latest_windows_sdk_binary("fxc.exe") {
-            return path.to_string_lossy().into_owned();
-        }
-
-        panic!("Failed to find fxc.exe");
+        panic!(
+            "Failed to find fxc.exe (when cross-compiling for Windows, set GPUI_FXC_PATH to a program that takes fxc.exe's arguments)"
+        );
     }
 
     fn compile_shader_for_module(
