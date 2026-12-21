@@ -292,6 +292,7 @@ pub struct X11ClientState {
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
+    cursor_settings: X11CursorSettings,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
@@ -550,6 +551,10 @@ impl X11Connection {
             .context("Failed to initialize cursor theme handler")?
             .reply()
             .context("Failed to initialize cursor theme handler")?;
+        let cursor_settings = X11CursorSettings::read(
+            &resource_database,
+            &xcb_connection.setup().roots[x_root_index],
+        );
 
         let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
 
@@ -611,6 +616,7 @@ impl X11Connection {
                 composing: false,
 
                 cursor_handle,
+                cursor_settings,
                 cursor_styles: HashMap::default(),
                 cursor_cache: HashMap::default(),
                 cursor_hidden_window: None,
@@ -669,6 +675,7 @@ pub fn set_x11_scale_factor(scale_factor: f32) -> bool {
             scale_factor
         );
         state.scale_factor = scale_factor;
+        state.reload_cursors_if_desktop_changed();
         state
             .windows
             .values()
@@ -679,6 +686,52 @@ pub fn set_x11_scale_factor(scale_factor: f32) -> bool {
         window.set_scale_factor(scale_factor);
     }
     true
+}
+
+/// The cursor theme and size x11rb's `cursor::Handle` loads cursors at, read the way it reads
+/// them (`XCURSOR_THEME`, then `Xcursor.theme`; `XCURSOR_SIZE`, then `Xcursor.size`, then
+/// `Xft.dpi`, then the screen's size), so the client can tell when the desktop changed them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct X11CursorSettings {
+    theme: Option<String>,
+    size: u32,
+}
+
+impl X11CursorSettings {
+    fn read(resource_database: &Database, screen: &xproto::Screen) -> Self {
+        Self::from_sources(
+            std::env::var("XCURSOR_THEME").ok(),
+            std::env::var("XCURSOR_SIZE").ok(),
+            resource_database,
+            screen.width_in_pixels.min(screen.height_in_pixels),
+        )
+    }
+
+    fn from_sources(
+        theme_variable: Option<String>,
+        size_variable: Option<String>,
+        resource_database: &Database,
+        shorter_screen_side: u16,
+    ) -> Self {
+        let theme = theme_variable.or_else(|| {
+            resource_database
+                .get_string("Xcursor.theme", "")
+                .map(str::to_string)
+        });
+        let positive_resource = |name: &str| {
+            resource_database
+                .get_value::<u32>(name, "")
+                .ok()
+                .flatten()
+                .filter(|value| *value > 0)
+        };
+        let size = size_variable
+            .and_then(|size| size.parse().ok())
+            .or_else(|| positive_resource("Xcursor.size"))
+            .or_else(|| positive_resource("Xft.dpi").map(|dpi| dpi * 16 / 72))
+            .unwrap_or(u32::from(shorter_screen_side / 48));
+        Self { theme, size }
+    }
 }
 
 #[derive(Clone)]
@@ -2535,6 +2588,91 @@ impl X11ClientState {
         cursor
     }
 
+    /// Loads the cursors again when the desktop's cursor theme or size changed since they were
+    /// loaded. x11rb's cursor handle reads both once, so after a live scale change
+    /// (`set_x11_scale_factor`) every cursor kept the size of the launch scale: a GNOME session
+    /// that started on a 200% screen kept a 48px pointer on its 100% screen, where the desktop had
+    /// rewritten `Xcursor.size` and `Xft.dpi` to 24px and 96. The cursors now match what a
+    /// launch at the new scale would load.
+    fn reload_cursors_if_desktop_changed(&mut self) {
+        let resource_database =
+            match x11rb::resource_manager::new_from_default(&*self.xcb_connection) {
+                Ok(resource_database) => resource_database,
+                Err(error) => {
+                    log::warn!("X11: could not read the resource database again: {error}");
+                    return;
+                }
+            };
+        let Some(screen) = self.xcb_connection.setup().roots.get(self.x_root_index) else {
+            return;
+        };
+        let settings = X11CursorSettings::read(&resource_database, screen);
+        self.resource_database = resource_database;
+        if settings == self.cursor_settings {
+            return;
+        }
+        let Some(cursor_handle) = cursor::Handle::new(
+            &*self.xcb_connection,
+            self.x_root_index,
+            &self.resource_database,
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from))
+        .context("X11: failed to reload the cursor theme")
+        .log_err() else {
+            return;
+        };
+        log::info!(
+            "X11 cursor size changed from {} to {} (theme {:?})",
+            self.cursor_settings.size,
+            settings.size,
+            settings.theme
+        );
+        self.cursor_handle = cursor_handle;
+        self.cursor_settings = settings;
+
+        let mut stale_cursors = self
+            .cursor_cache
+            .drain()
+            .filter_map(|(_, cursor)| cursor)
+            .collect::<Vec<_>>();
+        let styled_windows = self
+            .cursor_styles
+            .iter()
+            .map(|(x_window, style)| (*x_window, *style))
+            .collect::<Vec<_>>();
+        for (x_window, style) in styled_windows {
+            // The hidden window gets its cursor back from the new cache when the mouse moves.
+            if self.cursor_hidden_window == Some(x_window) {
+                continue;
+            }
+            let Some(cursor) = self.get_cursor_icon(style) else {
+                continue;
+            };
+            check_reply(
+                || "Failed to set the reloaded cursor",
+                self.xcb_connection.change_window_attributes(
+                    x_window,
+                    &ChangeWindowAttributesAux {
+                        cursor: Some(cursor),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .log_err();
+        }
+        // A window still showing an old cursor keeps it alive on the server until it changes.
+        stale_cursors.sort_unstable();
+        stale_cursors.dedup();
+        for cursor in stale_cursors {
+            self.xcb_connection
+                .free_cursor(cursor)
+                .map(|cookie| cookie.ignore_error())
+                .log_err();
+        }
+        self.xcb_connection.flush().log_err();
+    }
+
     fn get_or_create_invisible_cursor(&mut self) -> Option<xproto::Cursor> {
         if let Some(cursor) = self.invisible_cursor_cache {
             return Some(cursor);
@@ -3509,6 +3647,70 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursor_settings(
+        theme_variable: Option<&str>,
+        size_variable: Option<&str>,
+        resources: &str,
+    ) -> X11CursorSettings {
+        X11CursorSettings::from_sources(
+            theme_variable.map(str::to_string),
+            size_variable.map(str::to_string),
+            &Database::new_from_data(resources.as_bytes()),
+            1080,
+        )
+    }
+
+    #[test]
+    fn cursor_size_follows_the_desktop_resources_like_x11rb() {
+        // GNOME on a 200% screen, then the same session after moving to its 100% screen.
+        let launch = cursor_settings(
+            None,
+            None,
+            "Xcursor.size: 48\nXcursor.theme: Yaru\nXft.dpi: 192\n",
+        );
+        let moved = cursor_settings(
+            None,
+            None,
+            "Xcursor.size: 24\nXcursor.theme: Yaru\nXft.dpi: 96\n",
+        );
+        assert_eq!(launch.size, 48);
+        assert_eq!(launch.theme.as_deref(), Some("Yaru"));
+        assert_eq!(moved.size, 24);
+        assert_ne!(launch, moved);
+
+        // Without `Xcursor.size` the size comes from `Xft.dpi`, as x11rb picks it.
+        assert_eq!(cursor_settings(None, None, "Xft.dpi: 192\n").size, 42);
+        assert_eq!(cursor_settings(None, None, "Xft.dpi: 96\n").size, 21);
+        // Nothing announced: the shorter screen side / 48.
+        assert_eq!(cursor_settings(None, None, "").size, 22);
+    }
+
+    #[test]
+    fn cursor_variables_win_and_keep_the_cursor_when_only_the_scale_changes() {
+        let launch = cursor_settings(
+            Some("Bibata"),
+            Some("24"),
+            "Xcursor.size: 48\nXft.dpi: 192\n",
+        );
+        assert_eq!(launch.size, 24);
+        assert_eq!(launch.theme.as_deref(), Some("Bibata"));
+        // A desktop that fixes the size in the environment (Hyprland's `XCURSOR_SIZE`) keeps it
+        // when the scale changes, so the cursors are not loaded again.
+        assert_eq!(
+            launch,
+            cursor_settings(
+                Some("Bibata"),
+                Some("24"),
+                "Xcursor.size: 24\nXft.dpi: 96\n"
+            )
+        );
+        // An unreadable `XCURSOR_SIZE` falls through to the resources, as in x11rb.
+        assert_eq!(
+            cursor_settings(None, Some("big"), "Xcursor.size: 32\n").size,
+            32
+        );
+    }
 
     #[test]
     fn xdnd_drops_name_files_as_uris_or_plain_paths() {
