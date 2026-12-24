@@ -3656,10 +3656,10 @@ impl Interactivity {
             node.set_author_id(id.to_string());
         }
         if let Some(label) = &self.aria.label {
-            node.set_label(label.to_string());
+            node.set_label(crate::text_system::accessible_text(label));
         }
         if let Some(description) = &self.aria.description {
-            node.set_description(description.to_string());
+            node.set_description(crate::text_system::accessible_text(description));
         }
         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
             node.set_keyboard_shortcut(keyshortcuts.to_string());

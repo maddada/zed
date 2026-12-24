@@ -195,7 +195,7 @@ impl Element for Text {
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        node.set_value(self.text.to_string());
+        node.set_value(crate::text_system::accessible_text(&self.text));
     }
 
     fn request_layout(
@@ -957,7 +957,7 @@ impl Element for InteractiveText {
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        node.set_value(self.text.text.to_string());
+        node.set_value(crate::text_system::accessible_text(&self.text.text));
     }
 
     fn request_layout(
