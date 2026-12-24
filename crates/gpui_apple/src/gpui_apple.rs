@@ -11,6 +11,7 @@ mod fast;
 pub mod keychain;
 mod metal_atlas;
 pub mod metal_renderer;
+mod painted_groups;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]

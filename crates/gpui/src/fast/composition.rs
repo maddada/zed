@@ -536,11 +536,8 @@ impl Scene {
         for bounds in &active_layers {
             self.push_layer(*bounds);
         }
-        for shape in &active_clips {
-            crate::fast::rounded_clip::record(
-                self,
-                crate::fast::rounded_clip::ClipOperation::Begin(*shape),
-            );
+        for clip in &active_clips {
+            crate::fast::rounded_clip::record(self, *clip);
         }
         for operation in operations {
             match operation {

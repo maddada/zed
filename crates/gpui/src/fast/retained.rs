@@ -65,6 +65,17 @@ pub(crate) fn note_restored_input_handler(window: &mut Window, handler: &Platfor
     }
 }
 
+/// Clips the hitboxes inserted since the frame held `start` of them to the part of the view
+/// they are in that shows, if it is painted wider than that. See [`RetainedState::visible`].
+#[inline]
+pub(crate) fn clip_hitboxes_to_visible(window: &mut Window, start: usize) {
+    if let Some(visible) = window.retained_state.visible {
+        for hitbox in &mut window.next_frame.hitboxes[start..] {
+            hitbox.content_mask.bounds = hitbox.content_mask.bounds.intersect(&visible);
+        }
+    }
+}
+
 /// The retained subtrees being prepainted right now, for something deferred
 /// from them to be counted as theirs.
 #[inline(always)]
@@ -151,6 +162,8 @@ pub(crate) struct RetainedContext {
     pub(crate) composition_surface: Option<crate::fast::composition::CompositionSurfaceId>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) content_mask: ContentMask<Pixels>,
+    /// See [`RetainedState::visible`].
+    pub(crate) visible: Option<Bounds<Pixels>>,
     pub(crate) text_style: TextStyle,
     pub(crate) opacity: f32,
 }
@@ -275,6 +288,9 @@ pub(crate) struct RetainedState {
     /// The focus of the input handler last given to the platform window, if
     /// one was. See [`note_restored_input_handler`].
     pub(crate) installed_input_focus: Option<Option<crate::FocusId>>,
+    /// Inside a view painted wider than the window shows it (`painted_group::pictured`), the
+    /// part that does show, which its hitboxes are clipped to.
+    pub(crate) visible: Option<Bounds<Pixels>>,
 }
 
 /// Ghostex: the retention a new window starts with, once the host has chosen it
@@ -319,6 +335,7 @@ impl RetainedState {
             rendering_since: FxHashMap::default(),
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
+            visible: None,
         }
     }
 
@@ -672,6 +689,7 @@ impl Window {
             && context.bounds == bounds
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
+            && context.visible == self.retained_state.visible
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
     }
@@ -949,6 +967,7 @@ impl Window {
                     composition_surface: None,
                     bounds: Bounds::default(),
                     content_mask: ContentMask::default(),
+                    visible: None,
                     text_style: TextStyle::default(),
                     opacity: 1.,
                 }),
@@ -1019,6 +1038,7 @@ impl Window {
             composition_surface: crate::fast::composition::input_surface(self),
             bounds,
             content_mask: self.content_mask(),
+            visible: self.retained_state.visible,
             text_style: self.text_style(),
             opacity: self.element_opacity,
         };

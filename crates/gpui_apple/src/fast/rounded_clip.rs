@@ -175,29 +175,53 @@ pub(crate) fn draw_tile(
 ) -> Result<()> {
     let old_texture = renderer.path_intermediate_texture.take();
     let old_msaa = renderer.path_intermediate_msaa_texture.take();
-    let result = (|| {
-        renderer.update_path_intermediate_textures(viewport)?;
-        let bindings = write_instances(scene, writer)?;
-        let encoder =
-            new_command_encoder_for_texture(commands, texture, viewport, Some(background))?;
-        encode(
-            renderer,
-            scene,
-            &bindings,
-            writer,
-            texture,
-            viewport,
-            commands,
-            &mut Vec::new(),
-            surface_textures,
-            encoder,
-        )?
-        .endEncoding();
-        Ok(())
-    })();
+    let result = renderer
+        .update_path_intermediate_textures(viewport)
+        .and_then(|()| {
+            draw_scene(
+                renderer,
+                scene,
+                writer,
+                texture,
+                viewport,
+                commands,
+                background,
+                surface_textures,
+            )
+        });
     renderer.path_intermediate_texture = old_texture;
     renderer.path_intermediate_msaa_texture = old_msaa;
     result
+}
+
+/// Draws `scene` into `texture`, whose size the renderer's path textures have if it draws paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_scene(
+    renderer: &mut MetalRenderer,
+    scene: &Scene,
+    writer: &mut InstanceBufferWriter,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    viewport: Size<DevicePixels>,
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    background: MTLClearColor,
+    surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+) -> Result<()> {
+    let bindings = write_instances(scene, writer)?;
+    let encoder = new_command_encoder_for_texture(commands, texture, viewport, Some(background))?;
+    encode(
+        renderer,
+        scene,
+        &bindings,
+        writer,
+        texture,
+        viewport,
+        commands,
+        &mut Vec::new(),
+        surface_textures,
+        encoder,
+    )?
+    .endEncoding();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,6 +242,11 @@ fn encode(
         let batch = match batch {
             SceneBatch::Primitives(batch) => batch,
             SceneBatch::Effect(effect_index) => {
+                let effect = scene.effects.get(effect_index);
+                if effect.is_some_and(|effect| effect.placement.is_some()) {
+                    // A painted group is drawn into the open pass, and clipped as sprites are.
+                    bind(&encoder, clips, &renderer.device);
+                }
                 encoder = renderer.encode_effect(
                     scene,
                     effect_index,

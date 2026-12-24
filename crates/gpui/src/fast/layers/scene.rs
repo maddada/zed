@@ -363,11 +363,16 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
         }
         // An effect group is placed by `Scene::pop_effect` and never recorded
         // as a paint operation, so no layer moves one; its captured scene
-        // would stay where it was.
+        // would stay where it was. A painted group is recorded, and its scene
+        // is relative to its placement.
         #[cfg(target_os = "macos")]
         Primitive::Effect(effect) => {
             mv(&mut effect.bounds);
             mv(&mut effect.content_mask.bounds);
+            if let Some(placement) = &mut effect.placement {
+                mv(&mut placement.bounds);
+                mv(&mut placement.clip);
+            }
         }
     }
 }

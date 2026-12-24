@@ -41,8 +41,18 @@ pub(crate) fn compile(scene: &mut Scene) {
     let mut stack = vec![new_scene()];
     let mut shapes = Vec::new();
     let mut redundant = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut narrowed = Narrowed::default();
     for operation in &operations {
+        #[cfg(target_os = "macos")]
+        if narrowed.take(operation, shapes.len(), stack.last_mut().unwrap()) {
+            continue;
+        }
         match operation {
+            #[cfg(target_os = "macos")]
+            PaintOperation::FastRoundedClip(ClipOperation::Narrow(_)) => {
+                unreachable!("taken by `Narrowed`")
+            }
             PaintOperation::FastRoundedClip(ClipOperation::Begin(shape)) => {
                 let already_active = shapes.contains(shape);
                 redundant.push(already_active);
@@ -122,6 +132,82 @@ pub(crate) fn compile(scene: &mut Scene) {
     compiled.fast_rounded_clip.compiled = true;
     compiled.sort_scratch = mem::take(&mut scene.sort_scratch);
     *scene = compiled;
+}
+
+/// The `ClipOperation::Narrow` scopes open while compiling, innermost last.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Narrowed(Vec<NarrowScope>);
+
+#[cfg(target_os = "macos")]
+struct NarrowScope {
+    /// The rectangle, inside those of the scopes around it.
+    bounds: crate::Bounds<crate::ScaledPixels>,
+    /// How many rounded clips were open when it began, which tells its `End` from theirs.
+    clips: usize,
+    /// How many shader effects are open that began in it. What they capture is left whole, as a
+    /// shader can show any of it anywhere; what it shows is narrowed.
+    effects: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl Narrowed {
+    /// Draws `operation` into `scene` if a scope changes how it is drawn, returning whether that
+    /// was so. `clips` is how many rounded clips are open.
+    fn take(&mut self, operation: &PaintOperation, clips: usize, scene: &mut Scene) -> bool {
+        if let PaintOperation::FastRoundedClip(ClipOperation::Narrow(bounds)) = operation {
+            let bounds = match self.0.last() {
+                Some(outer) => bounds.intersect(&outer.bounds),
+                None => *bounds,
+            };
+            self.0.push(NarrowScope {
+                bounds,
+                clips,
+                effects: 0,
+            });
+            return true;
+        }
+        let Some(scope) = self.0.last_mut() else {
+            return false;
+        };
+        match operation {
+            PaintOperation::FastRoundedClip(ClipOperation::End) if scope.clips == clips => {
+                self.0.pop();
+            }
+            PaintOperation::EndEffect => {
+                scope.effects = scope.effects.saturating_sub(1);
+                return false;
+            }
+            PaintOperation::Primitive(_) | PaintOperation::StartLayer(_) if scope.effects > 0 => {
+                return false;
+            }
+            PaintOperation::Primitive(primitive) => {
+                let mut primitive = primitive.clone();
+                let viewports = crate::fast::layers::paint::Viewports {
+                    snapped: scope.bounds,
+                    exact: scope.bounds,
+                };
+                crate::fast::layers::paint::clip_primitive(&mut primitive, viewports);
+                scene.insert_primitive(primitive);
+            }
+            PaintOperation::StartLayer(bounds) => {
+                scene.push_layer(bounds.intersect(&scope.bounds));
+            }
+            PaintOperation::StartEffect {
+                effect,
+                bounds,
+                content_mask,
+            } => {
+                let content_mask = ContentMask {
+                    bounds: content_mask.bounds.intersect(&scope.bounds),
+                };
+                scene.push_effect(effect.clone(), *bounds, content_mask);
+                scope.effects += 1;
+            }
+            PaintOperation::FastRoundedClip(_) | PaintOperation::EndLayer => return false,
+        }
+        true
+    }
 }
 
 fn geometry(shape: Shape) -> LayerFrame {

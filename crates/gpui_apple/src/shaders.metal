@@ -979,6 +979,50 @@ fragment float4 effect_composite_fragment(
   return effect_texture.sample(effect_sampler, input.texture_position);
 }
 
+struct PaintedGroupVertexOutput {
+  float4 position [[position]];
+  float2 texture_position;
+  float clip_distance [[clip_distance]][4];
+};
+
+struct PaintedGroupFragmentInput {
+  float4 position [[position]];
+  float2 texture_position;
+};
+
+vertex PaintedGroupVertexOutput painted_group_vertex(
+    uint unit_vertex_id [[vertex_id]],
+    constant float2 *unit_vertices [[buffer(PaintedGroupInputIndex_Vertices)]],
+    constant PaintedGroupSprite &group [[buffer(PaintedGroupInputIndex_Group)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(PaintedGroupInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  float4 clip_distance = distance_from_clip_rect(unit_vertex, group.bounds,
+                                                 group.content_mask.bounds);
+  return PaintedGroupVertexOutput{
+      to_device_position(unit_vertex, group.bounds, viewport_size),
+      unit_vertex * float2(group.extent.x, group.extent.y),
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+}
+
+// The texture holds premultiplied colour. Its edges are clamped to the part the
+// content fills, because the rest of it is empty.
+fragment float4 painted_group_fragment(
+    PaintedGroupFragmentInput input [[stage_in]],
+    constant PaintedGroupSprite &group [[buffer(PaintedGroupInputIndex_Group)]],
+    texture2d<float> group_texture [[texture(PaintedGroupInputIndex_Texture)]]) {
+  constexpr sampler group_sampler(mag_filter::linear, min_filter::linear,
+                                  mip_filter::linear);
+  float2 half_texel = 0.5f / float2(group_texture.get_width(), group_texture.get_height());
+  float2 position = clamp(input.texture_position, half_texel,
+                          float2(group.extent.x, group.extent.y) - half_texel);
+  // Half a level sharper than the exact one, which keeps small text readable.
+  float4 color = group_texture.sample(group_sampler, position, bias(-0.5f));
+  float coverage =
+      saturate(0.5f - quad_sdf(input.position.xy, group.clip, group.corner_radii));
+  return color * coverage * group.opacity;
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

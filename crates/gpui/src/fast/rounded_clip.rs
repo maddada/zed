@@ -23,6 +23,12 @@ pub(crate) struct Shape {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ClipOperation {
     Begin(Shape),
+    /// Draws what is painted until the matching `End` only inside a rectangle, although it was
+    /// painted with wider content masks, which its operations keep. Compiling narrows the masks
+    /// of the primitives drawn, so unlike `Begin` it costs the renderer nothing. See
+    /// `painted_group::pictured`.
+    #[cfg(target_os = "macos")]
+    Narrow(Bounds<ScaledPixels>),
     End,
 }
 
@@ -32,6 +38,11 @@ impl ClipOperation {
             Self::Begin(mut shape) => {
                 shape.bounds.origin += delta;
                 Self::Begin(shape)
+            }
+            #[cfg(target_os = "macos")]
+            Self::Narrow(mut bounds) => {
+                bounds.origin += delta;
+                Self::Narrow(bounds)
             }
             Self::End => Self::End,
         }
@@ -54,6 +65,18 @@ impl ClipOperation {
                     shape.radii.bottom_right.height,
                     shape.radii.bottom_left.width,
                     shape.radii.bottom_left.height,
+                ] {
+                    hasher.write_u32(value.0.to_bits());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Narrow(bounds) => {
+                hasher.write_u8(5);
+                for value in [
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
                 ] {
                     hasher.write_u32(value.0.to_bits());
                 }
@@ -200,6 +223,14 @@ pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
         ClipOperation::Begin(shape) => {
             scene.fast_rounded_clip.begin(index, shape);
         }
+        #[cfg(target_os = "macos")]
+        ClipOperation::Narrow(bounds) => {
+            let shape = Shape {
+                bounds,
+                radii: Corners::default(),
+            };
+            scene.fast_rounded_clip.begin(index, shape);
+        }
         ClipOperation::End => {
             let scope = *scene
                 .fast_rounded_clip
@@ -214,9 +245,14 @@ pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
         .push(crate::scene::PaintOperation::FastRoundedClip(operation));
 }
 
-pub(crate) fn track(operation: ClipOperation, active: &mut Vec<Shape>) -> anyhow::Result<()> {
+pub(crate) fn track(
+    operation: ClipOperation,
+    active: &mut Vec<ClipOperation>,
+) -> anyhow::Result<()> {
     match operation {
-        ClipOperation::Begin(shape) => active.push(shape),
+        ClipOperation::Begin(_) => active.push(operation),
+        #[cfg(target_os = "macos")]
+        ClipOperation::Narrow(_) => active.push(operation),
         ClipOperation::End => {
             anyhow::ensure!(
                 active.pop().is_some(),
