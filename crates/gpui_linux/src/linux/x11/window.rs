@@ -1090,58 +1090,6 @@ impl X11WindowStatePtr {
 }
 
 impl X11WindowStatePtr {
-    /// Asks the server for a new size and, with `origin` in root device pixels, a new place.
-    fn configure_frame(&self, size: Size<Pixels>, origin: Option<Point<i32>>) -> bool {
-        let (size, fixed_size) = {
-            let state = self.state.borrow();
-            (size.to_device_pixels(state.scale_factor), state.fixed_size)
-        };
-        #[cfg(target_os = "linux")]
-        {
-            self.set_app_frame_size(size.width.0, size.height.0);
-            if let Some(origin) = origin {
-                self.set_app_frame_origin(origin.x, origin.y);
-            }
-        }
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
-        if fixed_size {
-            let mut hints = WmSizeHints::new();
-            let dimensions = (width as i32, height as i32);
-            hints.min_size = Some(dimensions);
-            hints.max_size = Some(dimensions);
-            if check_reply(
-                || "X11 fixed-size window hints update failed",
-                hints.set_normal_hints(&*self.xcb, self.x_window),
-            )
-            .log_err()
-            .is_none()
-            {
-                return false;
-            }
-        }
-
-        let mut aux = xproto::ConfigureWindowAux::new()
-            .width(width)
-            .height(height);
-        if let Some(origin) = origin {
-            aux = aux.x(origin.x).y(origin.y);
-        }
-        let configured = check_reply(
-            || {
-                format!(
-                    "X11 ConfigureWindow failed. width: {}, height: {}",
-                    width, height
-                )
-            },
-            self.xcb.configure_window(self.x_window, &aux),
-        )
-        .log_err()
-        .is_some();
-        xcb_flush(&self.xcb);
-        configured
-    }
-
     /// Lays the window out again at a new scale (`set_x11_scale_factor`). The X window keeps its
     /// size in device pixels, as it would if the window manager left it alone, so its logical size
     /// changes and GPUI hears of it through the resize callback.
@@ -2449,15 +2397,70 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        self.0.configure_frame(size, None);
+        #[cfg(target_os = "linux")]
+        {
+            let scale_factor = self.0.state.borrow().scale_factor;
+            let device_size = size.to_device_pixels(scale_factor);
+            self.0
+                .set_app_frame_size(device_size.width.0, device_size.height.0);
+        }
+        let state = self.0.state.borrow();
+        let size = size.to_device_pixels(state.scale_factor);
+        let width = size.width.0 as u32;
+        let height = size.height.0 as u32;
+        if state.fixed_size {
+            let mut hints = WmSizeHints::new();
+            let dimensions = (width as i32, height as i32);
+            hints.min_size = Some(dimensions);
+            hints.max_size = Some(dimensions);
+            if check_reply(
+                || "X11 fixed-size window hints update failed",
+                hints.set_normal_hints(&*self.0.xcb, self.0.x_window),
+            )
+            .log_err()
+            .is_none()
+            {
+                return;
+            }
+        }
+
+        check_reply(
+            || {
+                format!(
+                    "X11 ConfigureWindow failed. width: {}, height: {}",
+                    width, height
+                )
+            },
+            self.0.xcb.configure_window(
+                self.0.x_window,
+                &xproto::ConfigureWindowAux::new()
+                    .width(width)
+                    .height(height),
+            ),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
     }
 
     #[cfg(target_os = "linux")]
     fn set_x11_frame(&mut self, frame: Bounds<Pixels>) -> bool {
-        let scale_factor = self.0.state.borrow().scale_factor;
-        let origin = frame.to_device_pixels(scale_factor).origin;
-        self.0
-            .configure_frame(frame.size, Some(origin.map(|value| value.0)))
+        let scale = self.0.state.borrow().scale_factor;
+        let origin = frame.to_device_pixels(scale).origin;
+        self.0.set_app_frame_origin(origin.x.0, origin.y.0);
+        self.resize(frame.size);
+        let moved = check_reply(
+            || "X11 window placement failed",
+            self.0.xcb.configure_window(
+                self.0.x_window,
+                &xproto::ConfigureWindowAux::new()
+                    .x(origin.x.0)
+                    .y(origin.y.0),
+            ),
+        )
+        .log_err()
+        .is_some();
+        xcb_flush(&self.0.xcb);
+        moved
     }
 
     #[cfg(target_os = "linux")]
