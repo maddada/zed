@@ -30,7 +30,7 @@ use std::{
     collections::VecDeque,
     fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
-    ops::{Deref, DerefMut, Range},
+    ops::{Deref, DerefMut, Range, RangeInclusive},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -241,8 +241,35 @@ pub struct TextSystem {
     /// non-positive horizontal advance (for example Euclid Circular A's U+0060 grave accent,
     /// authored with combining-mark metrics), paired with a spacing fallback `FontId`.
     zero_advance_ascii: RwLock<FxHashMap<FontId, ZeroAdvanceAscii>>,
+    symbol_font: RwLock<Option<SymbolFont>>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
     missing_glyph_receiver: Mutex<Option<MissingGlyphReceiver>>,
+}
+
+/// Ghostex: the font a range of private characters is drawn in, see [`TextSystem::set_symbol_font`].
+#[derive(Clone)]
+struct SymbolFont {
+    font_id: FontId,
+    characters: RangeInclusive<char>,
+}
+
+impl SymbolFont {
+    /// Whether `text` could hold one of the symbols, without decoding it: every character of the
+    /// last private plane, where they have to be, starts with this byte.
+    fn may_be_in(text: &str) -> bool {
+        text.as_bytes().contains(&0xF4)
+    }
+}
+
+/// What the symbols of [`TextSystem::set_symbol_font`] are called.
+static SYMBOL_WORDS: std::sync::OnceLock<fn(&str) -> String> = std::sync::OnceLock::new();
+
+/// `text` as a screen reader should get it: its symbols in words.
+pub(crate) fn accessible_text(text: &str) -> String {
+    match SYMBOL_WORDS.get().filter(|_| SymbolFont::may_be_in(text)) {
+        Some(words) => words(text),
+        None => text.to_string(),
+    }
 }
 
 /// Prefixed to a family name, asks for exactly that family whatever
@@ -293,6 +320,7 @@ impl TextSystem {
             font_generation: Arc::default(),
             font_family_substitutions: RwLock::default(),
             zero_advance_ascii: RwLock::default(),
+            symbol_font: RwLock::default(),
             missing_glyph_reporter: Arc::new(MissingGlyphReporter {
                 generation: missing_glyph_generation.clone(),
                 sender,
@@ -355,6 +383,28 @@ impl TextSystem {
         self.font_ids_by_font.write().clear();
         self.zero_advance_ascii.write().clear();
         self.font_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Ghostex: draws `characters`, a range of the last private plane (U+100000 to U+10FFFD), in
+    /// `font` wherever they stand in a text, whatever font that text asks for. The platforms look
+    /// for a missing glyph in the system's fonts and not in one the app brought, so an app's own
+    /// symbols need this to be plain characters of a string. `words` turns a text with symbols into
+    /// the one a screen reader gets.
+    pub fn set_symbol_font(
+        &self,
+        font: &Font,
+        characters: RangeInclusive<char>,
+        words: fn(&str) -> String,
+    ) -> Result<()> {
+        let font_id = self.platform_text_system.font_id(font)?;
+        *self.symbol_font.write() = Some(SymbolFont {
+            font_id,
+            characters,
+        });
+        SYMBOL_WORDS.get_or_init(|| words);
+        crate::fast::text::fonts_changed();
+        self.font_generation.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// How many times the installed fonts or the family substitution have
@@ -825,6 +875,12 @@ impl TextSystem {
 
     fn effective_font_id_for_char(&self, font_id: FontId, ch: char) -> FontId {
         if !ch.is_ascii() || !(b'!'..=b'~').contains(&(ch as u8)) {
+            if ch >= '\u{100000}'
+                && let Some(symbols) = self.symbol_font.read().as_ref()
+                && symbols.characters.contains(&ch)
+            {
+                return symbols.font_id;
+            }
             return font_id;
         }
         let entry = self.zero_advance_ascii_for(font_id, None);
@@ -849,6 +905,69 @@ impl TextSystem {
         if len == 0 {
             return;
         }
+        if let Some(run) = text.get(offset..offset + len)
+            && SymbolFont::may_be_in(run)
+            && let Some(symbols) = self.symbol_font.read().clone()
+        {
+            let mut split = decoration_changed;
+            let mut start = 0;
+            while start < run.len() {
+                let rest = &run[start..];
+                let is_symbol = |character: char| symbols.characters.contains(&character);
+                let in_symbols = rest.starts_with(is_symbol);
+                let piece_len = rest
+                    .find(|character| is_symbol(character) != in_symbols)
+                    .unwrap_or(rest.len());
+                if in_symbols {
+                    if !split
+                        && let Some(last) = font_runs.last_mut()
+                        && last.font_id == symbols.font_id
+                    {
+                        last.len += piece_len;
+                    } else {
+                        font_runs.push(FontRun {
+                            len: piece_len,
+                            font_id: symbols.font_id,
+                        });
+                    }
+                } else {
+                    self.push_plain_font_run(
+                        text,
+                        offset + start,
+                        piece_len,
+                        font,
+                        font_id,
+                        split,
+                        font_runs,
+                    );
+                }
+                split = true;
+                start += piece_len;
+            }
+            return;
+        }
+        self.push_plain_font_run(
+            text,
+            offset,
+            len,
+            font,
+            font_id,
+            decoration_changed,
+            font_runs,
+        );
+    }
+
+    /// [`Self::push_font_run`] for text without symbols.
+    fn push_plain_font_run(
+        &self,
+        text: &str,
+        offset: usize,
+        len: usize,
+        font: &Font,
+        font_id: FontId,
+        decoration_changed: bool,
+        font_runs: &mut Vec<FontRun>,
+    ) {
         let push_piece =
             |font_runs: &mut Vec<FontRun>, piece_len: usize, piece_font_id: FontId, split: bool| {
                 if let Some(last) = font_runs.last_mut()
@@ -1650,6 +1769,29 @@ mod font_resolution_tests {
         let exact = format!("{EXACT_FONT_FAMILY_PREFIX}Inter");
 
         assert_eq!(text_system.resolve_font(&font(exact)), FontId(1));
+    }
+
+    #[test]
+    fn symbols_draw_in_their_own_font_inside_any_text() {
+        let text_system = with_fonts();
+        let text = "Undo \u{10F100}Z";
+        let runs = |text_system: &TextSystem| {
+            let mut runs = Vec::new();
+            let inter = font("Inter");
+            text_system.push_font_run(text, 0, text.len(), &inter, FontId(1), false, &mut runs);
+            runs.iter()
+                .map(|run| (run.len, run.font_id))
+                .collect::<Vec<_>>()
+        };
+        *text_system.symbol_font.write() = Some(SymbolFont {
+            font_id: FontId(9),
+            characters: '\u{10F100}'..='\u{10F117}',
+        });
+
+        assert_eq!(
+            runs(&text_system),
+            [(5, FontId(1)), (4, FontId(9)), (1, FontId(1))]
+        );
     }
 
     #[test]
