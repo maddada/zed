@@ -3349,6 +3349,16 @@ impl Window {
         self.platform_window.set_x11_frame_in_parent(frame)
     }
 
+    /// Set the frame of an X11 window in root window coordinates, for one without an explicit
+    /// owner. Returns false when this is not an X11 window.
+    ///
+    /// A pop-up's frame is held for a moment after it opens, against window managers that change
+    /// it. A frame set past GPUI in that moment is undone the same way; this one is held instead.
+    #[cfg(target_os = "linux")]
+    pub fn set_x11_frame(&mut self, frame: Bounds<Pixels>) -> bool {
+        self.platform_window.set_x11_frame(frame)
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
