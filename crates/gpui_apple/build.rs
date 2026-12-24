@@ -68,6 +68,8 @@ mod apple_build {
             "SurfaceBounds".into(),
             "EffectCompositeInputIndex".into(),
             "EffectCompositeBounds".into(),
+            "PaintedGroupInputIndex".into(),
+            "PaintedGroupSprite".into(),
             "TransformationMatrix".into(),
         ]);
         config.no_includes = true;
@@ -87,7 +89,10 @@ mod apple_build {
         ];
 
         // Source files from this crate
-        let local_src_paths = [crate_dir.join("src/metal_renderer.rs")];
+        let local_src_paths = [
+            crate_dir.join("src/metal_renderer.rs"),
+            crate_dir.join("src/painted_groups.rs"),
+        ];
 
         for src_path in gpui_src_paths.iter().chain(local_src_paths.iter()) {
             println!("cargo:rerun-if-changed={}", src_path.display());

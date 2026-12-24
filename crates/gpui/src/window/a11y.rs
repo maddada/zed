@@ -273,6 +273,18 @@ impl A11y {
         }
     }
 
+    /// Leaves what is drawn next out of the frame's tree, until [`Self::resume`] is given what
+    /// this returns.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn suspend(&mut self) -> bool {
+        std::mem::replace(&mut self.active_this_frame, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resume(&mut self, active: bool) {
+        self.active_this_frame = active;
+    }
+
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
         crate::fast::a11y::begin_frame(self);

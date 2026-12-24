@@ -195,6 +195,7 @@ impl Scene {
             content_mask,
             effect,
             scene,
+            placement: None,
         }));
     }
 
@@ -1025,6 +1026,9 @@ pub struct PaintEffect {
     pub content_mask: ContentMask<ScaledPixels>,
     pub effect: ShaderEffect,
     pub scene: Arc<Scene>,
+    /// Set for a [`crate::PaintedGroup`]: `scene` starts at (0, 0) and has no shaders, and
+    /// `effect.id` names the texture that keeps it.
+    pub placement: Option<crate::PaintedGroupPlacement>,
 }
 
 #[cfg(target_os = "macos")]

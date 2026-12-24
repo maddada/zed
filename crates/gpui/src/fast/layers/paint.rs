@@ -550,9 +550,9 @@ fn insert_overlay(
 /// primitive's but a path's, and on [`snap_path`]'s grid, as
 /// `Window::paint_path` takes it, for paths.
 #[derive(Clone, Copy)]
-struct Viewports {
-    snapped: Bounds<ScaledPixels>,
-    exact: Bounds<ScaledPixels>,
+pub(crate) struct Viewports {
+    pub(crate) snapped: Bounds<ScaledPixels>,
+    pub(crate) exact: Bounds<ScaledPixels>,
 }
 
 fn viewports(window: &Window) -> Viewports {
@@ -654,8 +654,18 @@ pub(crate) fn draw_into_frame<'a>(
     delta: Point<ScaledPixels>,
 ) {
     let viewports = viewports(window);
+    draw_into_scene(&mut window.next_frame.scene, operations, delta, viewports);
+}
+
+/// Draws a layer's content into `scene` as [`draw_into_frame`] does into the frame, clipped to
+/// `viewports`.
+pub(crate) fn draw_into_scene<'a>(
+    scene: &mut Scene,
+    operations: impl IntoIterator<Item = &'a PaintOperation>,
+    delta: Point<ScaledPixels>,
+    viewports: Viewports,
+) {
     let viewport = viewports.snapped;
-    let scene = &mut window.next_frame.scene;
     for operation in operations {
         match operation {
             PaintOperation::Primitive(primitive) => {
@@ -681,7 +691,7 @@ pub(crate) fn draw_into_frame<'a>(
 }
 
 /// Narrows every content mask `primitive` carries to `viewports`.
-fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
+pub(crate) fn clip_primitive(primitive: &mut Primitive, viewports: Viewports) {
     let mask = match primitive {
         Primitive::Path(_) => &viewports.exact,
         _ => &viewports.snapped,

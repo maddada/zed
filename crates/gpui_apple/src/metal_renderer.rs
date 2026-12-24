@@ -220,6 +220,7 @@ pub struct MetalRenderer {
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     pub(crate) fast_layers: crate::fast::layers::TileCache,
+    pub(crate) painted_groups: crate::painted_groups::PaintedGroups,
 }
 
 #[repr(C)]
@@ -477,6 +478,14 @@ impl MetalRenderer {
             "effect_composite_fragment",
             MTLPixelFormat::BGRA8Unorm,
         )?;
+        let painted_group_pipeline_state = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "painted_group",
+            "painted_group_vertex",
+            "painted_group_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
         let effect_pass_vertex_function = library
             .newFunctionWithName(&NSString::from_str("effect_pass_vertex"))
             .context("locating vertex function effect_pass_vertex")?;
@@ -547,6 +556,7 @@ impl MetalRenderer {
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
             fast_layers: crate::fast::layers::TileCache::default(),
+            painted_groups: crate::painted_groups::PaintedGroups::new(painted_group_pipeline_state),
         })
     }
 
@@ -638,6 +648,7 @@ impl MetalRenderer {
     pub fn release_hidden_window_resources(&mut self) {
         self.release_window_path_textures();
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
+        self.painted_groups.clear();
     }
 
     /// Ghostex: allocates the window's path textures at `size` unless they already have it.
@@ -771,6 +782,8 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        // Before the tiles, whose rasterizing notes the ones the frame composites, for it to find.
+        crate::painted_groups::rasterize(self, scene);
         crate::fast::layers::raster::rasterize_tiles(self, scene);
         let mut writer = InstanceBufferWriter::new(
             &self.device,
@@ -1012,7 +1025,7 @@ impl MetalRenderer {
     /// Encodes `scene` into `texture`, whose top-left corner is the scene's
     /// origin. Leaves no render encoder open, including on error.
     #[allow(clippy::too_many_arguments)]
-    fn encode_scene(
+    pub(crate) fn encode_scene(
         &mut self,
         scene: &Scene,
         instance_bindings: &InstanceBindings,
@@ -1746,8 +1759,22 @@ impl MetalRenderer {
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         surface_textures: &mut SurfaceTextures,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
-        command_encoder.endEncoding();
         let effect = scene.effects.get(effect_index);
+        if let Some(effect) = effect
+            && let Some(placement) = &effect.placement
+        {
+            // Rasterized before the frame's pass began, so the pass stays open.
+            crate::painted_groups::composite(
+                self,
+                effect,
+                placement,
+                writer,
+                viewport_size,
+                command_encoder,
+            )?;
+            return Ok(command_encoder.retain());
+        }
+        command_encoder.endEncoding();
         let output = match effect {
             Some(effect) => self.render_effect(effect, writer, command_buffer, surface_textures)?,
             None => None,
@@ -2236,6 +2263,21 @@ fn scene_in_effect_space(scene: &Scene, origin: Point<ScaledPixels>) -> Scene {
             bounds: offset_bounds(surface.bounds),
             content_mask: offset_mask(surface.content_mask),
             ..surface.clone()
+        })
+        .collect();
+    local.effects = scene
+        .effects
+        .iter()
+        .filter_map(|effect| {
+            let mut placement = effect.placement?;
+            placement.bounds = offset_bounds(placement.bounds);
+            placement.clip = offset_bounds(placement.clip);
+            Some(PaintEffect {
+                bounds: offset_bounds(effect.bounds),
+                content_mask: offset_mask(effect.content_mask),
+                placement: Some(placement),
+                ..effect.clone()
+            })
         })
         .collect();
     local

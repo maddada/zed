@@ -14,6 +14,7 @@ pub fn source(source: &str) -> String {
         "path_sprite_fragment",
         "surface_fragment",
         "surface_bgra_fragment",
+        "painted_group_fragment",
     ] {
         let start = source
             .find(&format!("fragment float4 {name}("))
@@ -34,7 +35,7 @@ pub fn source(source: &str) -> String {
             }
         }
         let body = &source[body_start + 1..body_end];
-        let premultiplied = name == "path_sprite_fragment";
+        let premultiplied = matches!(name, "path_sprite_fragment" | "painted_group_fragment");
         let body = mask_returns(body, premultiplied);
         source.replace_range(body_start + 1..body_end, &body);
         source.insert_str(signature_end, ", constant FastRoundedClip *fast_clip_shapes [[buffer(28)]], constant uint &fast_clip_enabled [[buffer(29)]]");

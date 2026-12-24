@@ -1294,6 +1294,8 @@ pub struct Window {
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) global_ids: crate::fast::global_id::GlobalIdCache,
     pub(crate) retained_state: crate::fast::retained::RetainedState,
+    #[cfg(target_os = "macos")]
+    pub(crate) pictured_states: crate::painted_group::states::PicturedStates,
     pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
     pub(crate) fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache,
     pub(crate) fast_layers: crate::fast::layers::WindowLayers,
@@ -1318,7 +1320,7 @@ pub struct Window {
     tooltip_presentation: Option<(AnyView, Bounds<Pixels>)>,
     tooltip_suppressions: Rc<Cell<usize>>,
     frosted_surface: bool,
-    frosted_regions: Vec<(Bounds<Pixels>, Pixels)>,
+    pub(crate) frosted_regions: Vec<(Bounds<Pixels>, Pixels)>,
     applied_frosted_regions: Option<Vec<(Bounds<Pixels>, Pixels)>>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
@@ -2530,6 +2532,8 @@ impl Window {
             element_id_stack: ElementIdStack::default(),
             global_ids: crate::fast::global_id::GlobalIdCache::default(),
             retained_state: crate::fast::retained::RetainedState::new(cx),
+            #[cfg(target_os = "macos")]
+            pictured_states: Default::default(),
             text_style_stack: crate::fast::text_style::TextStyleStack::default(),
             fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache::default(),
             fast_layers: crate::fast::layers::WindowLayers::default(),
@@ -3507,6 +3511,13 @@ impl Window {
         self.platform_window.set_traffic_light_position(position);
     }
 
+    /// Sets the distance between the centres of the macOS traffic light buttons, which otherwise
+    /// keep the system's. Needs a traffic light position.
+    #[cfg(target_os = "macos")]
+    pub fn set_traffic_light_pitch(&self, pitch: Pixels) {
+        self.platform_window.set_traffic_light_pitch(pitch);
+    }
+
     /// Sets the application identifier.
     pub fn set_app_id(&mut self, app_id: &str) {
         self.platform_window.set_app_id(app_id);
@@ -4151,6 +4162,8 @@ impl Window {
         crate::fast::global_id::GlobalIdCache::finish_frame(&mut self.global_ids);
         crate::fast::retained::finish_retained_frame(self);
         self.next_frame.finish(&mut self.rendered_frame);
+        #[cfg(target_os = "macos")]
+        crate::painted_group::states::finish_frame(self);
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -4590,7 +4603,7 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+    pub(crate) fn prepaint_deferred_draws(&mut self, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
         // Process deferred draws in multiple rounds to support nesting.
@@ -4673,7 +4686,7 @@ impl Window {
         }
     }
 
-    fn paint_deferred_draws(&mut self, cx: &mut App) {
+    pub(crate) fn paint_deferred_draws(&mut self, cx: &mut App) {
         assert_eq!(self.element_id_stack.len(), 0);
 
         // Paint all deferred draws in priority order.
@@ -4973,7 +4986,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Everything `f` lays out and paints is `opacity` as strong.
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -8287,6 +8301,8 @@ impl Window {
             .element_states
             .remove(&key)
             .or_else(|| self.rendered_frame.element_states.remove(&key));
+        #[cfg(target_os = "macos")]
+        let state = state.or_else(|| self.pictured_states.take(&key));
         (key, state)
     }
 
