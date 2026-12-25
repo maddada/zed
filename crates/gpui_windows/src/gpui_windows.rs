@@ -46,7 +46,9 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
-pub use fast::dynamic_textures::{DirectXDynamicTexture, shared_textures_supported};
+pub use fast::dynamic_textures::{
+    DirectXDynamicTexture, adapter_luid, is_software_adapter, shared_textures_supported,
+};
 pub use platform::WindowsPlatform;
 
 pub(crate) use windows::Win32::Foundation::HWND;

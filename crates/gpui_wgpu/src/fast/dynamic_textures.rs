@@ -44,6 +44,7 @@ pub struct WgpuDynamicTexture {
     pub(crate) context: WgpuContext,
     pub(crate) texture: DynamicTexture,
     pub(crate) size: Size<DevicePixels>,
+    detached: bool,
 }
 
 impl WgpuContext {
@@ -96,6 +97,7 @@ impl WgpuContext {
             context: self.clone(),
             texture,
             size,
+            detached: false,
         })
     }
 
@@ -122,6 +124,7 @@ impl WgpuContext {
             context: self.clone(),
             texture,
             size,
+            detached: false,
         })
     }
 }
@@ -240,16 +243,37 @@ impl WgpuDynamicTexture {
     ) -> Result<()> {
         window.paint_dynamic_texture_with_corners(bounds, self.texture, corner_radii)
     }
-}
 
-impl Drop for WgpuDynamicTexture {
-    fn drop(&mut self) {
-        self.context
+    /// Detaches this texture from GPUI's lookup table and dynamic-texture metadata synchronously
+    /// on the calling thread, returning the underlying `(wgpu::Texture, wgpu::TextureView)` so
+    /// GPU resource destruction can happen off-thread after synchronization completes.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn detach(mut self) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        self.detached = true;
+        let removed = self
+            .context
             .fast_dynamic_textures
             .0
             .lock()
             .remove(&self.texture.id());
         self.texture.remove();
+        removed
+    }
+}
+
+impl Drop for WgpuDynamicTexture {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        let removed = self
+            .context
+            .fast_dynamic_textures
+            .0
+            .lock()
+            .remove(&self.texture.id());
+        self.texture.remove();
+        drop(removed);
     }
 }
 
