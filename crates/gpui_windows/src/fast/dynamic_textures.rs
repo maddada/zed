@@ -34,7 +34,10 @@ use windows::{
         Foundation::HANDLE,
         Graphics::{
             Direct3D11::*,
-            Dxgi::{Common::*, CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1},
+            Dxgi::{
+                Common::*, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1,
+                IDXGIDevice,
+            },
         },
     },
     core::Interface,
@@ -217,39 +220,55 @@ impl DynamicTexturePlatform for CpuUploads {
     }
 }
 
-/// Whether textures another process shares by NT handle can be opened on
-/// GPUI's device: it supports `ID3D11Device1` and runs on the system's default
-/// adapter, the one a browser's GPU process picks unless told otherwise.
+fn current_adapter_desc(device: &ID3D11Device) -> Result<DXGI_ADAPTER_DESC1> {
+    unsafe {
+        device
+            .cast::<IDXGIDevice>()?
+            .GetAdapter()?
+            .cast::<IDXGIAdapter1>()?
+            .GetDesc1()
+            .context("reading GPUI's adapter")
+    }
+}
+
+/// The DXGI adapter LUID (`HighPart`, `LowPart`) of GPUI's current Direct3D 11
+/// device, for pinning another process's GPU (such as Chromium's
+/// `--use-adapter-luid`) to the same adapter. `None` until a window made
+/// GPUI's device.
+pub fn adapter_luid() -> Option<(i32, u32)> {
+    let device = STORE.lock().device.as_ref()?.0.clone();
+    let desc = current_adapter_desc(&device).ok()?;
+    Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart))
+}
+
+/// Whether GPUI's current Direct3D 11 device runs on a software DXGI adapter
+/// (`DXGI_ADAPTER_FLAG_SOFTWARE`, e.g. WARP / Microsoft Basic Render Driver).
 /// `None` until a window made GPUI's device.
+pub fn is_software_adapter() -> Option<bool> {
+    let device = STORE.lock().device.as_ref()?.0.clone();
+    let desc = current_adapter_desc(&device).ok()?;
+    Some((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+}
+
+/// Whether textures another process shares by NT handle can be opened on
+/// GPUI's device: it supports `ID3D11Device1` on a hardware DXGI adapter.
+/// Callers sharing textures from another process (such as Chromium) must pin
+/// that process to [`adapter_luid`] so both sides use the same GPU on
+/// dual-GPU systems. `None` until a window made GPUI's device.
 pub fn shared_textures_supported() -> Option<Result<()>> {
-    let store = STORE.lock();
-    let (device, _) = store.device.as_ref()?;
-    Some(check_shared_textures(device))
+    let device = STORE.lock().device.as_ref()?.0.clone();
+    Some(check_shared_textures(&device))
 }
 
 fn check_shared_textures(device: &ID3D11Device) -> Result<()> {
     device
         .cast::<ID3D11Device1>()
         .context("GPUI's Direct3D 11 device has no ID3D11Device1")?;
-    let ours = unsafe {
-        device
-            .cast::<IDXGIDevice>()?
-            .GetAdapter()?
-            .GetDesc()
-            .context("reading GPUI's adapter")?
-    };
-    let default = unsafe {
-        CreateDXGIFactory1::<IDXGIFactory1>()?
-            .EnumAdapters1(0)?
-            .GetDesc1()
-            .context("reading the default adapter")?
-    };
+    let desc = current_adapter_desc(device)?;
     anyhow::ensure!(
-        ours.AdapterLuid.LowPart == default.AdapterLuid.LowPart
-            && ours.AdapterLuid.HighPart == default.AdapterLuid.HighPart,
-        "GPUI draws on {} but the default adapter is {}",
-        adapter_name(&ours.Description),
-        adapter_name(&default.Description)
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0,
+        "GPUI draws on software adapter {}",
+        adapter_name(&desc.Description)
     );
     Ok(())
 }

@@ -7,7 +7,7 @@ mod wgpu_renderer;
 pub use cosmic_text_system::*;
 pub use fast::dynamic_textures::WgpuDynamicTexture;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub use fast::dmabuf_copier::{DmabufRing, DmabufSourceKey};
+pub use fast::dmabuf_copier::{DmabufRing, DmabufSourceKey, shutdown_dmabuf_teardown};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use fast::external_texture::DmabufImport;
 pub use wgpu;

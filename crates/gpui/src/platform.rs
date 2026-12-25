@@ -1273,6 +1273,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_x11_frame_in_parent(&mut self, _frame: Bounds<Pixels>) -> bool {
         false
     }
+    #[cfg(target_os = "linux")]
+    fn set_x11_frame(&mut self, _frame: Bounds<Pixels>) -> bool {
+        false
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;

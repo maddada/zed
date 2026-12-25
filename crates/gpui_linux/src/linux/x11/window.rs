@@ -2443,6 +2443,27 @@ impl PlatformWindow for X11Window {
     }
 
     #[cfg(target_os = "linux")]
+    fn set_x11_frame(&mut self, frame: Bounds<Pixels>) -> bool {
+        let scale = self.0.state.borrow().scale_factor;
+        let origin = frame.to_device_pixels(scale).origin;
+        self.0.set_app_frame_origin(origin.x.0, origin.y.0);
+        self.resize(frame.size);
+        let moved = check_reply(
+            || "X11 window placement failed",
+            self.0.xcb.configure_window(
+                self.0.x_window,
+                &xproto::ConfigureWindowAux::new()
+                    .x(origin.x.0)
+                    .y(origin.y.0),
+            ),
+        )
+        .log_err()
+        .is_some();
+        xcb_flush(&self.0.xcb);
+        moved
+    }
+
+    #[cfg(target_os = "linux")]
     fn set_x11_frame_in_parent(&mut self, frame: Bounds<Pixels>) -> bool {
         let bounds = {
             let state = self.0.state.borrow();

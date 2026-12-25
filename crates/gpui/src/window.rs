@@ -72,7 +72,7 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 pub use native_occlusions::{
-    NativeViewCover, native_occlusion_row_gap, nudge_out_of_native_occlusions,
+    NativeViewCover, native_occlusion_row_gap,
 };
 
 use self::a11y::A11y;
@@ -3349,6 +3349,16 @@ impl Window {
         self.platform_window.set_x11_frame_in_parent(frame)
     }
 
+    /// Set the frame of an X11 window in root window coordinates, for one without an explicit
+    /// owner. Returns false when this is not an X11 window.
+    ///
+    /// A pop-up's frame is held for a moment after it opens, against window managers that change
+    /// it. A frame set past GPUI in that moment is undone the same way; this one is held instead.
+    #[cfg(target_os = "linux")]
+    pub fn set_x11_frame(&mut self, frame: Bounds<Pixels>) -> bool {
+        self.platform_window.set_x11_frame(frame)
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()
@@ -4564,8 +4574,13 @@ impl Window {
             }
 
             if !occlusions.is_empty() && cover.is_none() {
-                tooltip_bounds =
-                    nudge_out_of_native_occlusions(tooltip_bounds, &occlusions, window_bounds);
+                (tooltip_bounds, cover) = NativeViewCover::dodge_or_cover(
+                    tooltip_bounds,
+                    &occlusions,
+                    window_bounds,
+                    None,
+                    cx,
+                );
             }
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.

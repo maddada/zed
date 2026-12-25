@@ -8,14 +8,19 @@
 //! inside `OnAcceleratedPaint` when the caller attaches the returned
 //! `SYNC_FILE` read fence to the source dmabuf (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`).
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use ash::vk;
 use gpui::{Bounds, Corners, Pixels, Window};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::fast::external_texture::{DmabufImport, acquire_and_release_external_textures};
 use crate::{WgpuContext, WgpuDynamicTexture};
@@ -23,6 +28,8 @@ use crate::{WgpuContext, WgpuDynamicTexture};
 const RING_SLOTS: usize = 3;
 const MAX_CACHED_SOURCES: usize = 6;
 const FENCE_WAIT_NS: u64 = 500_000_000;
+const MAX_PENDING_TEARDOWNS: usize = 32;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Cache key identifying a pooled Chromium dmabuf by kernel inode and layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +58,9 @@ struct CopierDevice {
     supports_sync_file_import: bool,
     bgra_export_modifiers: Vec<u64>,
     rgba_export_modifiers: Vec<u64>,
+    /// Keeps GPUI's `VkInstance` alive until after `CopierDevice::drop` calls `vkDestroyDevice`
+    /// (Rust runs `Drop::drop` before dropping fields).
+    _instance: wgpu::Instance,
 }
 
 // SAFETY: Vulkan device handles are thread-safe when queue submissions are
@@ -212,6 +222,7 @@ impl CopierDevice {
             supports_sync_file_import,
             bgra_export_modifiers,
             rgba_export_modifiers,
+            _instance: context.instance.clone(),
         })
     }
 
@@ -1159,31 +1170,73 @@ impl DmabufRing {
     }
 }
 
-impl Drop for DmabufRing {
-    fn drop(&mut self) {
-        self.wait_all_copies();
+struct RetiredSlot {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    wgpu_texture: Option<(wgpu::Texture, wgpu::TextureView)>,
+    copy_fence: vk::Fence,
+    wait_sem: vk::Semaphore,
+    signal_sem: vk::Semaphore,
+    copy_in_flight: bool,
+    gpui_acquired: bool,
+    gpui_release_sub: Option<wgpu::SubmissionIndex>,
+}
+
+struct RetiredRing {
+    /// Declared before `context` so `CopierDevice` drops before `WgpuContext` if this is the last
+    /// reference; `CopierDevice` also keeps `wgpu::Instance` alive until after `vkDestroyDevice`.
+    copier: Arc<CopierDevice>,
+    context: WgpuContext,
+    cmd_pool: vk::CommandPool,
+    slots: Vec<RetiredSlot>,
+    sources: Vec<CachedSource>,
+}
+
+// SAFETY: `RetiredRing` exclusively owns its Vulkan command pool, fences, semaphores, images,
+// and device memory; GPUI's `DynamicTexture` handles were already detached synchronously on the
+// dropping thread, and `CopierDevice` + `WgpuContext` + `wgpu::Texture` are `Send`.
+unsafe impl Send for RetiredRing {}
+
+impl RetiredRing {
+    fn teardown(mut self) {
         for slot in &mut self.slots {
+            if slot.copy_in_flight {
+                let _ = unsafe {
+                    self.copier
+                        .device
+                        .wait_for_fences(&[slot.copy_fence], true, FENCE_WAIT_NS)
+                };
+                slot.copy_in_flight = false;
+            }
+        }
+        let mut any_gpui_acquired = false;
+        for slot in &mut self.slots {
+            if slot.gpui_acquired {
+                any_gpui_acquired = true;
+            }
             if let Some(release_sub) = slot.gpui_release_sub.take() {
                 let _ = self.context.device.poll(wgpu::PollType::Wait {
                     submission_index: Some(release_sub),
-                    timeout: Some(std::time::Duration::from_millis(200)),
+                    timeout: Some(Duration::from_millis(200)),
                 });
             }
         }
-        for (_, src) in self.source_cache.drain(..) {
-            unsafe {
-                self.copier.device.destroy_image(src.image, None);
-                self.copier.device.free_memory(src.memory, None);
-            }
+        if any_gpui_acquired {
+            let _ = self.context.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(200)),
+            });
         }
-        for src in self.ephemeral_sources.drain(..) {
+        for src in self.sources.drain(..) {
             unsafe {
                 self.copier.device.destroy_image(src.image, None);
                 self.copier.device.free_memory(src.memory, None);
             }
         }
         for slot in self.slots.drain(..) {
-            drop(slot.gpui_texture);
+            // Release GPUI's imported wgpu::Texture/TextureView before destroying the exporting
+            // Vulkan image and memory on the copier device.
+            drop(slot.wgpu_texture);
             unsafe {
                 self.copier.device.destroy_fence(slot.copy_fence, None);
                 self.copier.device.destroy_semaphore(slot.wait_sem, None);
@@ -1195,5 +1248,156 @@ impl Drop for DmabufRing {
         unsafe {
             self.copier.device.destroy_command_pool(self.cmd_pool, None);
         }
+    }
+}
+
+struct TeardownState {
+    queue: VecDeque<RetiredRing>,
+    shutting_down: bool,
+    worker_exited: bool,
+}
+
+struct TeardownWorker {
+    state: Arc<(Mutex<TeardownState>, Condvar)>,
+}
+
+impl TeardownWorker {
+    fn spawn() -> Option<Self> {
+        let state = Arc::new((
+            Mutex::new(TeardownState {
+                queue: VecDeque::new(),
+                shutting_down: false,
+                worker_exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("gpui-dmabuf-teardown".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock();
+                        loop {
+                            if let Some(job) = guard.queue.pop_front() {
+                                break Some(job);
+                            }
+                            if guard.shutting_down {
+                                guard.worker_exited = true;
+                                cvar.notify_all();
+                                break None;
+                            }
+                            cvar.wait(&mut guard);
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+                    job.teardown();
+                }
+            })
+            .ok()?;
+        Some(Self { state })
+    }
+}
+
+static TEARDOWN_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_WORKER: OnceLock<Option<TeardownWorker>> = OnceLock::new();
+
+fn enqueue_ring_teardown(retired: RetiredRing) {
+    if TEARDOWN_SHUTTING_DOWN.load(Ordering::Acquire) {
+        retired.teardown();
+        return;
+    }
+    let Some(worker) = TEARDOWN_WORKER.get_or_init(TeardownWorker::spawn).as_ref() else {
+        retired.teardown();
+        return;
+    };
+    let (lock, cvar) = &*worker.state;
+    let inline = {
+        let mut guard = lock.lock();
+        if TEARDOWN_SHUTTING_DOWN.load(Ordering::Acquire) {
+            guard.shutting_down = true;
+            cvar.notify_all();
+            Some(retired)
+        } else if guard.shutting_down || guard.queue.len() >= MAX_PENDING_TEARDOWNS {
+            Some(retired)
+        } else {
+            guard.queue.push_back(retired);
+            cvar.notify_one();
+            None
+        }
+    };
+    if let Some(retired) = inline {
+        retired.teardown();
+    }
+}
+
+/// Drains all pending off-thread `DmabufRing` Vulkan teardowns and stops the teardown worker
+/// thread before process exit so background `vkWaitForFences` / `vkDestroy*` calls never race
+/// with Vulkan ICD / driver teardown. Subsequent drops tear down inline.
+pub fn shutdown_dmabuf_teardown() {
+    TEARDOWN_SHUTTING_DOWN.store(true, Ordering::Release);
+    let mut worker_finished = true;
+    if let Some(Some(worker)) = TEARDOWN_WORKER.get() {
+        let (lock, cvar) = &*worker.state;
+        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        let mut guard = lock.lock();
+        guard.shutting_down = true;
+        cvar.notify_all();
+        while !guard.worker_exited {
+            if cvar.wait_until(&mut guard, deadline).timed_out() {
+                worker_finished = false;
+                break;
+            }
+        }
+    }
+    if worker_finished {
+        let copier = SHARED_COPIER.lock().take();
+        drop(copier);
+    }
+}
+
+impl Drop for DmabufRing {
+    fn drop(&mut self) {
+        if self.slots.is_empty()
+            && self.source_cache.is_empty()
+            && self.ephemeral_sources.is_empty()
+        {
+            unsafe {
+                self.copier.device.destroy_command_pool(self.cmd_pool, None);
+            }
+            return;
+        }
+        // Detach GPUI sprite/dynamic-texture handles synchronously on the dropping thread so GPUI
+        // never samples a retired slot, then offload the blocking Vulkan fence waits, wgpu device
+        // polls, and `vkDestroy*` calls to the bounded background teardown worker.
+        let slots = self
+            .slots
+            .drain(..)
+            .map(|slot| RetiredSlot {
+                image: slot.image,
+                memory: slot.memory,
+                wgpu_texture: slot.gpui_texture.detach(),
+                copy_fence: slot.copy_fence,
+                wait_sem: slot.wait_sem,
+                signal_sem: slot.signal_sem,
+                copy_in_flight: slot.copy_in_flight,
+                gpui_acquired: slot.gpui_acquired,
+                gpui_release_sub: slot.gpui_release_sub,
+            })
+            .collect();
+        let mut sources =
+            Vec::with_capacity(self.source_cache.len() + self.ephemeral_sources.len());
+        sources.extend(self.source_cache.drain(..).map(|(_, src)| src));
+        sources.extend(self.ephemeral_sources.drain(..));
+        enqueue_ring_teardown(RetiredRing {
+            copier: Arc::clone(&self.copier),
+            context: self.context.clone(),
+            cmd_pool: self.cmd_pool,
+            slots,
+            sources,
+        });
     }
 }
