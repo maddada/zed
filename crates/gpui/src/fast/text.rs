@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use std::{
     any::Any,
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp,
     hash::{Hash, Hasher},
     mem,
@@ -49,6 +49,17 @@ pub(crate) struct TextMeasureInputs {
     /// The layout of the element whose inputs these are, or of a later one
     /// that took the measurement over while leaving the node with these.
     layout: RefCell<TextLayout>,
+    /// The widths the node these measure was last measured at. A caller can hand one layout from
+    /// frame to frame, to an element at another place, whose node then measures into it too: the
+    /// lines in it are this node's only while they have these widths.
+    measured_at: Cell<Option<MeasuredWidths>>,
+}
+
+/// The wrap width and the truncate width of a measurement.
+type MeasuredWidths = (Option<Pixels>, Option<Pixels>);
+
+fn measured_widths(inner: &TextLayoutInner) -> MeasuredWidths {
+    (inner.wrap_width, inner.truncate_width)
 }
 
 /// The decorations of a run: what it is painted with, and what shaping splits
@@ -236,6 +247,7 @@ fn measure_inputs(
         line_height,
         fonts_generation: fonts_generation(),
         layout: RefCell::new(layout.clone()),
+        measured_at: Cell::new(None),
     }
 }
 
@@ -337,11 +349,24 @@ fn adopt_measurement(inputs: &TextMeasureInputs, previous: &dyn Any) -> Adopted 
     if recolored && inputs.truncates() {
         return Adopted::No;
     }
+    // Taffy keeps the size the node came out at, so lines another node left in a shared layout
+    // would be painted in a box they were not wrapped for, for as long as the node is kept.
+    let kept = previous
+        .layout
+        .borrow()
+        .0
+        .borrow()
+        .as_ref()
+        .map(measured_widths);
+    if kept != previous.measured_at.get() {
+        return Adopted::No;
+    }
     let Some(mut inner) = carry_measurement(&previous.layout.borrow()) else {
         return Adopted::No;
     };
     let layout = inputs.layout.borrow();
     if recolored {
+        inputs.measured_at.set(kept);
         update_decoration_runs(&mut inner.lines, &inputs.runs());
         *layout.0.borrow_mut() = Some(inner);
         Adopted::Measurement
@@ -389,6 +414,7 @@ fn measure_text(
         line_height,
         layout,
         fonts_generation: _,
+        measured_at,
     } = inputs;
     let layout = &*layout.borrow();
     let (font_size, line_height) = (*font_size, *line_height);
@@ -432,6 +458,7 @@ fn measure_text(
         && truncate_width.is_none()
         && text_layout.truncate_width.is_none()
     {
+        measured_at.set(Some(measured_widths(text_layout)));
         return size;
     }
 
@@ -480,6 +507,7 @@ fn measure_text(
         (text.clone(), Cow::Borrowed(runs))
     };
     let len = text.len();
+    measured_at.set(Some((wrap_width, truncate_width)));
 
     let Some(lines) = window
         .text_system()
@@ -1152,6 +1180,7 @@ mod tests {
                 line_height,
                 fonts_generation: super::fonts_generation(),
                 layout: RefCell::new(TextLayout::default()),
+                measured_at: Default::default(),
             };
             let probe = |width| Size {
                 width,
