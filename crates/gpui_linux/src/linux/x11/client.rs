@@ -280,6 +280,8 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    /// The caret the input method was last given: the window and its spot in device pixels.
+    pub(crate) xim_spot: Option<(xproto::Window, i16, i16)>,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
@@ -355,6 +357,10 @@ impl X11ClientStatePtr {
         if state.composing || state.ximc.is_none() {
             return;
         }
+        if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
+            return;
+        }
+        state.xim_spot = None;
 
         let Some(mut ximc) = state.ximc.take() else {
             log::error!("bug: xim connection not set");
@@ -609,6 +615,7 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
+                xim_spot: None,
 
                 compose_state,
                 pre_edit_text: None,
@@ -1004,6 +1011,7 @@ impl X11Client {
         let Some((mut ximc, xim_handler)) = state.take_xim() else {
             return;
         };
+        state.xim_spot = None;
         let mut ic_attributes = ximc
             .build_ic_attributes()
             .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
@@ -1042,6 +1050,9 @@ impl X11Client {
     pub fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
+            return;
+        }
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
@@ -1909,7 +1920,54 @@ impl X11Client {
         };
     }
 
+    /// Tells the input method where the text caret is, when it moved since it was last told.
+    ///
+    /// An input method that composes in its own window (fcitx5 unless its "on the spot" style is
+    /// on) never calls `xim_handle_preedit`, and only the terminal calls
+    /// `invalidate_character_coordinates`, so every other text field left the spot at the window's
+    /// origin and the suggestion list opened there. Asked right before a key is forwarded, any
+    /// field that answers `bounds_for_range` gets its list beside the text.
+    fn update_xim_spot(&self, x_window: xproto::Window) {
+        if self.0.borrow().composing {
+            return;
+        }
+        let Some(area) = self
+            .get_window(x_window)
+            .and_then(|window| window.get_ime_area())
+        else {
+            return;
+        };
+        let spot = xim::Point {
+            x: u32::from(area.origin.x + area.size.width) as i16,
+            y: u32::from(area.origin.y + area.size.height) as i16,
+        };
+        let mut state = self.0.borrow_mut();
+        let told = Some((x_window, spot.x, spot.y));
+        if state.xim_spot == told {
+            return;
+        }
+        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+            return;
+        };
+        state.xim_spot = told;
+        let ic_attributes = ximc
+            .build_ic_attributes()
+            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+            .push(AttributeName::ClientWindow, x_window)
+            .push(AttributeName::FocusWindow, x_window)
+            .nested_list(AttributeName::PreeditAttributes, |b| {
+                b.push(AttributeName::SpotLocation, spot);
+            })
+            .build();
+        ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
+            .log_err();
+        state.restore_xim(ximc, xim_handler);
+    }
+
     fn xim_handle_event(&self, event: Event) -> Option<()> {
+        if let Event::KeyPress(event) = &event {
+            self.update_xim_spot(event.event);
+        }
         match event {
             Event::KeyPress(event) | Event::KeyRelease(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1960,6 +2018,7 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
+        state.xim_spot = None;
         state.composing = !text.is_empty();
         drop(state);
         window.handle_ime_preedit(text);
