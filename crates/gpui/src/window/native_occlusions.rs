@@ -57,15 +57,19 @@ impl NativeViewCover {
     ///
     /// CDXC:Tooltips 2026-12-25 WHY: a tip under a bar right above a web page that fills the rest
     /// of the window (a Live page's top bar) has no place that clears the page, and was left half
-    /// under it (the user's screenshot of the (i) beside "Ask for changes").
+    /// under it (the user's screenshot of the (i) beside "Ask for changes"). One whose `trigger`
+    /// is known also covers rather than move back onto its own trigger, where it hid the buttons
+    /// beside it.
     pub fn dodge_or_cover(
         bounds: Bounds<Pixels>,
         occlusions: &[Bounds<Pixels>],
         viewport: Bounds<Pixels>,
+        trigger: Option<Bounds<Pixels>>,
         cx: &App,
     ) -> (Bounds<Pixels>, Option<Self>) {
         let moved = nudge_out_of_native_occlusions(bounds, occlusions, viewport);
-        if occlusions.iter().any(|region| region.intersects(&moved))
+        let onto_trigger = moved != bounds && trigger.is_some_and(|it| it.intersects(&moved));
+        if (onto_trigger || occlusions.iter().any(|region| region.intersects(&moved)))
             && let Some(cover) = cx.try_global::<Self>().cloned()
         {
             return (bounds, Some(cover));

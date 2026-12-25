@@ -4578,6 +4578,7 @@ impl Window {
                     tooltip_bounds,
                     &occlusions,
                     window_bounds,
+                    None,
                     cx,
                 );
             }
