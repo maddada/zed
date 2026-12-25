@@ -52,6 +52,27 @@ impl NativeViewCover {
         }
     }
 
+    /// Where an overlay laid out at `bounds` goes beside `occlusions`: out of them when a shift can
+    /// clear them all, else where it was, covering them with the installed hook.
+    ///
+    /// CDXC:Tooltips 2026-12-25 WHY: a tip under a bar right above a web page that fills the rest
+    /// of the window (a Live page's top bar) has no place that clears the page, and was left half
+    /// under it (the user's screenshot of the (i) beside "Ask for changes").
+    pub fn dodge_or_cover(
+        bounds: Bounds<Pixels>,
+        occlusions: &[Bounds<Pixels>],
+        viewport: Bounds<Pixels>,
+        cx: &App,
+    ) -> (Bounds<Pixels>, Option<Self>) {
+        let moved = nudge_out_of_native_occlusions(bounds, occlusions, viewport);
+        if occlusions.iter().any(|region| region.intersects(&moved))
+            && let Some(cover) = cx.try_global::<Self>().cloned()
+        {
+            return (bounds, Some(cover));
+        }
+        (moved, None)
+    }
+
     /// Covers the native views `bounds` overlaps this frame, if any.
     pub fn cover_overlapped(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         if window

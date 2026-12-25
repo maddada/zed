@@ -72,7 +72,7 @@ mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
 pub use native_occlusions::{
-    NativeViewCover, native_occlusion_row_gap, nudge_out_of_native_occlusions,
+    NativeViewCover, native_occlusion_row_gap,
 };
 
 use self::a11y::A11y;
@@ -4574,8 +4574,12 @@ impl Window {
             }
 
             if !occlusions.is_empty() && cover.is_none() {
-                tooltip_bounds =
-                    nudge_out_of_native_occlusions(tooltip_bounds, &occlusions, window_bounds);
+                (tooltip_bounds, cover) = NativeViewCover::dodge_or_cover(
+                    tooltip_bounds,
+                    &occlusions,
+                    window_bounds,
+                    cx,
+                );
             }
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
