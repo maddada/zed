@@ -357,6 +357,9 @@ impl X11ClientStatePtr {
         if state.composing || state.ximc.is_none() {
             return;
         }
+        if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
+            return;
+        }
         state.xim_spot = None;
 
         let Some(mut ximc) = state.ximc.take() else {
@@ -1047,6 +1050,9 @@ impl X11Client {
     pub fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
+            return;
+        }
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();

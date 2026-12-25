@@ -8,12 +8,13 @@
 //! from `FocusIn` before then names input method 0: fcitx5 answers with an
 //! `XIM_ERROR` the client cannot parse, and the client drops its XIM
 //! connection for the rest of the session, leaving every window without an
-//! input method.
+//! input method. Moving the input method's list (`update_ime_position`) or
+//! resetting the context before then ends the connection the same way.
 
 use crate::linux::XimHandler;
 
 /// Whether the XIM handshake has created its input context, so that a focused
-/// window may create its own.
+/// window may create its own and the context may be changed.
 pub(crate) fn is_handshake_complete(handler: Option<&XimHandler>) -> bool {
     handler.is_some_and(|handler| handler.connected)
 }
