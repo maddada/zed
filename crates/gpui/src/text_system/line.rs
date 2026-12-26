@@ -46,7 +46,10 @@ pub struct ShapedLine {
     pub(crate) layout: Arc<LineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    /// One is stored inline. Nearly every line that is shaped on its own has one, and a shaped line
+    /// is moved several times between being shaped and being kept: upstream's 32 made each move copy
+    /// three kilobytes, a quarter of the work of repainting a terminal, which keeps 1,500 of them.
+    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
 }
 
 impl ShapedLine {
