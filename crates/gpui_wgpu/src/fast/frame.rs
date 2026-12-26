@@ -43,8 +43,8 @@ use crate::fast::globals::UploadedGlobals;
 use crate::fast::layers::{TileCache, composite, raster};
 use crate::fast::pass_state::PassState;
 use crate::wgpu_renderer::{
-    InstanceData, PathRasterizationVertex, PathSprite, WgpuBindGroupLayouts, WgpuPipelines,
-    WgpuRendererCore,
+    InstanceData, PathRasterizationVertex, PathSprite, QuadPipelineKind, WgpuBindGroupLayouts,
+    WgpuPipelines, WgpuRendererCore, classify_quad,
 };
 
 /// How far apart, in device pixels, path batches must be to share the
@@ -874,14 +874,15 @@ pub(crate) fn draw_scene(
         pass.set_bind_group(3, clip_binding, &[clip_offset]);
         let batch = step.batch;
         match batch {
-            PrimitiveBatch::Quads(range) => draw_batch(
+            PrimitiveBatch::Quads(range) => draw_quad_batch(
                 &mut pass,
                 &mut bound,
                 draw.globals,
-                &pipelines.quads,
+                pipelines,
                 &upload.quads,
-                None,
+                &scene.quads,
                 range,
+                step.clip.is_some(),
             ),
             PrimitiveBatch::Shadows(range) => draw_batch(
                 &mut pass,
@@ -1073,6 +1074,37 @@ fn begin_main_pass<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_quad_batch(
+    pass: &mut wgpu::RenderPass<'_>,
+    state: &mut PassState,
+    globals: &wgpu::BindGroup,
+    pipelines: &WgpuPipelines,
+    instances: &InstanceBinding,
+    quads: &[gpui::Quad],
+    range: Range<usize>,
+    masked: bool,
+) {
+    let mut i = range.start;
+    while i < range.end {
+        let kind = classify_quad(&quads[i]);
+        let start = i;
+        i += 1;
+        while i < range.end && classify_quad(&quads[i]) == kind {
+            i += 1;
+        }
+        let pipeline = match (kind, masked) {
+            (QuadPipelineKind::Invisible, _) => continue,
+            (QuadPipelineKind::Plain, false) => &pipelines.plain_quads_unmasked,
+            (QuadPipelineKind::Plain, true) => &pipelines.plain_quads,
+            (QuadPipelineKind::RoundedSolid, false) => &pipelines.rounded_solid_quads_unmasked,
+            (QuadPipelineKind::RoundedSolid, true) => &pipelines.rounded_solid_quads,
+            (QuadPipelineKind::Full, _) => &pipelines.quads,
+        };
+        draw_batch(pass, state, globals, pipeline, instances, None, start..i);
+    }
+}
+
 fn draw_batch(
     pass: &mut wgpu::RenderPass<'_>,
     state: &mut PassState,
@@ -1115,7 +1147,11 @@ fn rasterize_group(
         return false;
     };
     let (target_view, resolve_target, store) = match targets.msaa {
-        Some(msaa_view) => (msaa_view, Some(path_intermediate_view), wgpu::StoreOp::Discard),
+        Some(msaa_view) => (
+            msaa_view,
+            Some(path_intermediate_view),
+            wgpu::StoreOp::Discard,
+        ),
         None => (path_intermediate_view, None, wgpu::StoreOp::Store),
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

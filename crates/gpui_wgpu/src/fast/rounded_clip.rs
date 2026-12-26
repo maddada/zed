@@ -15,6 +15,15 @@ pub(crate) struct Clip {
 }
 
 impl Clip {
+    #[cfg(test)]
+    pub(crate) fn from_rect(bounds: [f32; 4], radii: [f32; 4]) -> Self {
+        Self {
+            bounds,
+            horizontal: radii,
+            vertical: radii,
+        }
+    }
+
     pub(crate) fn new(sprite: &gpui::PolychromeSprite, child: &Scene) -> Self {
         let b = sprite.bounds;
         let r = sprite.corner_radii;
@@ -276,6 +285,8 @@ pub(crate) fn group(scene: &Scene, texture: AtlasTextureId) -> Option<&LayerFram
 pub(crate) fn shader(source: &str) -> String {
     let mut source = source.to_owned();
     for name in [
+        "fs_plain_quad",
+        "fs_rounded_solid_quad",
         "fs_quad",
         "fs_shadow",
         "fs_path",
@@ -373,6 +384,9 @@ fn fast_clip_coverage(position: vec2<f32>) -> f32 {
 }
 
 fn fast_clip_color(color: vec4<f32>, position: vec2<f32>, premultiplied: bool) -> vec4<f32> {
+    if (fast_clip_flags.x == 0u) {
+        return color;
+    }
     let coverage = fast_clip_coverage(position);
     return vec4<f32>(color.rgb * select(1.0, coverage, premultiplied), color.a * coverage);
 }

@@ -124,6 +124,10 @@ pub struct WgpuSurfaceConfig {
 }
 
 pub(crate) struct WgpuPipelines {
+    pub(crate) plain_quads_unmasked: wgpu::RenderPipeline,
+    pub(crate) plain_quads: wgpu::RenderPipeline,
+    pub(crate) rounded_solid_quads_unmasked: wgpu::RenderPipeline,
+    pub(crate) rounded_solid_quads: wgpu::RenderPipeline,
     pub(crate) quads: wgpu::RenderPipeline,
     pub(crate) shadows: wgpu::RenderPipeline,
     pub(crate) path_rasterization: wgpu::RenderPipeline,
@@ -134,6 +138,95 @@ pub(crate) struct WgpuPipelines {
     pub(crate) poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuadPipelineKind {
+    Invisible,
+    Plain,
+    RoundedSolid,
+    Full,
+}
+
+pub(crate) fn classify_quad(quad: &gpui::Quad) -> QuadPipelineKind {
+    let Some(solid) = quad.background.as_solid() else {
+        return QuadPipelineKind::Full;
+    };
+    let borderless = quad.border_widths.top.0 == 0.0
+        && quad.border_widths.right.0 == 0.0
+        && quad.border_widths.bottom.0 == 0.0
+        && quad.border_widths.left.0 == 0.0;
+    if !borderless {
+        return QuadPipelineKind::Full;
+    }
+    let r = quad.corner_radii;
+    let unrounded = r.top_left.0 == 0.0
+        && r.top_right.0 == 0.0
+        && r.bottom_right.0 == 0.0
+        && r.bottom_left.0 == 0.0;
+    if solid.a == 0.0 && (unrounded || quad.border_color.a == 0.0) {
+        return QuadPipelineKind::Invisible;
+    }
+    let b = quad.bounds;
+    let m = quad.content_mask.bounds;
+    if !b.origin.x.0.is_finite()
+        || !b.origin.y.0.is_finite()
+        || !b.size.width.0.is_finite()
+        || !b.size.height.0.is_finite()
+        || !m.origin.x.0.is_finite()
+        || !m.origin.y.0.is_finite()
+        || !m.size.width.0.is_finite()
+        || !m.size.height.0.is_finite()
+        || b.size.width.0 <= 0.0
+        || b.size.height.0 <= 0.0
+        || m.size.width.0 <= 0.0
+        || m.size.height.0 <= 0.0
+    {
+        return QuadPipelineKind::Full;
+    }
+    let b_right = b.origin.x.0 + b.size.width.0;
+    let b_bottom = b.origin.y.0 + b.size.height.0;
+    let m_right = m.origin.x.0 + m.size.width.0;
+    let m_bottom = m.origin.y.0 + m.size.height.0;
+    if !b_right.is_finite()
+        || !b_bottom.is_finite()
+        || !m_right.is_finite()
+        || !m_bottom.is_finite()
+    {
+        return QuadPipelineKind::Full;
+    }
+    if m_right < b.origin.x.0
+        || m_bottom < b.origin.y.0
+        || b_right <= m.origin.x.0
+        || b_bottom <= m.origin.y.0
+    {
+        return QuadPipelineKind::Invisible;
+    }
+    // Vertex-shader clamping matches `clip_distances < 0.0` at every pixel center (n + 0.5)
+    // except when the clip mask cuts the right or bottom edge at an exact half-integer.
+    let clips_right = m_right < b_right;
+    let clips_bottom = m_bottom < b_bottom;
+    if (clips_right && (m_right - 0.5).fract() == 0.0)
+        || (clips_bottom && (m_bottom - 0.5).fract() == 0.0)
+    {
+        return QuadPipelineKind::Full;
+    }
+    if unrounded {
+        return QuadPipelineKind::Plain;
+    }
+    if quad.border_color.a == 0.0
+        && r.top_left.0.is_finite()
+        && r.top_right.0.is_finite()
+        && r.bottom_right.0.is_finite()
+        && r.bottom_left.0.is_finite()
+        && r.top_left.0 >= 0.0
+        && r.top_right.0 >= 0.0
+        && r.bottom_right.0 >= 0.0
+        && r.bottom_left.0 >= 0.0
+    {
+        return QuadPipelineKind::RoundedSolid;
+    }
+    QuadPipelineKind::Full
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -454,15 +547,14 @@ impl WgpuRenderer {
         // browser canvas takes `premultiplied` (and wgpu configures it). Picking from the list made
         // every web overlay window (a menu, a dialog) an opaque canvas, so whatever it left
         // unpainted showed as black: a dialog laid over the whole chat blacked the chat out.
-        let transparent_alpha_mode =
-            if adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
-                wgpu::CompositeAlphaMode::PreMultiplied
-            } else {
-                pick_alpha_mode(&[
-                    wgpu::CompositeAlphaMode::PreMultiplied,
-                    wgpu::CompositeAlphaMode::Inherit,
-                ])?
-            };
+        let transparent_alpha_mode = if adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else {
+            pick_alpha_mode(&[
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::Inherit,
+            ])?
+        };
 
         let opaque_alpha_mode = pick_alpha_mode(&[
             wgpu::CompositeAlphaMode::Opaque,
@@ -844,6 +936,58 @@ impl WgpuRendererCore {
             })
         };
 
+        let plain_quads_unmasked = create_pipeline(
+            "plain_quads_unmasked",
+            "vs_plain_quad",
+            "fs_plain_quad_unmasked",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
+        let plain_quads = create_pipeline(
+            "plain_quads",
+            "vs_plain_quad",
+            "fs_plain_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
+        let rounded_solid_quads_unmasked = create_pipeline(
+            "rounded_solid_quads_unmasked",
+            "vs_rounded_solid_quad",
+            "fs_rounded_solid_quad_unmasked",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
+        let rounded_solid_quads = create_pipeline(
+            "rounded_solid_quads",
+            "vs_rounded_solid_quad",
+            "fs_rounded_solid_quad",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
         let quads = create_pipeline(
             "quads",
             "vs_quad",
@@ -991,6 +1135,10 @@ impl WgpuRendererCore {
         );
 
         WgpuPipelines {
+            plain_quads_unmasked,
+            plain_quads,
+            rounded_solid_quads_unmasked,
+            rounded_solid_quads,
             quads,
             shadows,
             path_rasterization,
@@ -1655,12 +1803,33 @@ impl WgpuRendererCore {
 
             for batch in scene.batches() {
                 match batch {
-                    PrimitiveBatch::Quads(range) => self.draw_instances(
-                        &instance_bindings.quads,
-                        &self.resources().pipelines.quads,
-                        instance_range(range),
-                        &mut pass,
-                    ),
+                    PrimitiveBatch::Quads(range) => {
+                        let mut i = range.start;
+                        while i < range.end {
+                            let kind = classify_quad(&scene.quads[i]);
+                            let start = i;
+                            i += 1;
+                            while i < range.end && classify_quad(&scene.quads[i]) == kind {
+                                i += 1;
+                            }
+                            let pipeline = match kind {
+                                QuadPipelineKind::Invisible => continue,
+                                QuadPipelineKind::Plain => {
+                                    &self.resources().pipelines.plain_quads_unmasked
+                                }
+                                QuadPipelineKind::RoundedSolid => {
+                                    &self.resources().pipelines.rounded_solid_quads_unmasked
+                                }
+                                QuadPipelineKind::Full => &self.resources().pipelines.quads,
+                            };
+                            self.draw_instances(
+                                &instance_bindings.quads,
+                                pipeline,
+                                instance_range(start..i),
+                                &mut pass,
+                            );
+                        }
+                    }
                     PrimitiveBatch::Shadows(range) => self.draw_instances(
                         &instance_bindings.shadows,
                         &self.resources().pipelines.shadows,
@@ -3090,5 +3259,375 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+
+    #[test]
+    fn classify_quad_edge_cases() {
+        let mut q = solid_quad(10.0, 20.0, 100.0, 50.0, gpui::red());
+        q.border_color = gpui::transparent_black();
+        assert_eq!(classify_quad(&q), QuadPipelineKind::Plain);
+
+        // Transparent borderless solid quad writes nothing.
+        let mut invisible = q;
+        invisible.background = gpui::transparent_black().into();
+        assert_eq!(classify_quad(&invisible), QuadPipelineKind::Invisible);
+
+        // Exact half-pixel clip on right/bottom falls back to full fs_quad.
+        let mut half_clip = q;
+        half_clip.content_mask.bounds.size.width = 40.5.into();
+        assert_eq!(classify_quad(&half_clip), QuadPipelineKind::Full);
+
+        // Integer clip stays on Plain fast path.
+        let mut int_clip = q;
+        int_clip.content_mask.bounds.size.width = 40.0.into();
+        assert_eq!(classify_quad(&int_clip), QuadPipelineKind::Plain);
+
+        // Borderless rounded solid with transparent border color uses RoundedSolid.
+        let mut rounded = q;
+        rounded.corner_radii = Corners {
+            top_left: 8.0.into(),
+            top_right: 8.0.into(),
+            bottom_right: 0.0.into(),
+            bottom_left: 4.0.into(),
+        };
+        assert_eq!(classify_quad(&rounded), QuadPipelineKind::RoundedSolid);
+
+        // Rounded quad with non-transparent border_color stays on Full to preserve fs_quad AA quirk.
+        let mut rounded_tinted_border = rounded;
+        rounded_tinted_border.border_color = gpui::white();
+        assert_eq!(
+            classify_quad(&rounded_tinted_border),
+            QuadPipelineKind::Full
+        );
+
+        // Bordered quad stays on Full.
+        let mut bordered = q;
+        bordered.border_widths.left = 1.0.into();
+        assert_eq!(classify_quad(&bordered), QuadPipelineKind::Full);
+
+        // Gradient quad stays on Full.
+        let mut gradient = q;
+        gradient.background = linear_gradient(
+            90.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+        assert_eq!(classify_quad(&gradient), QuadPipelineKind::Full);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_quad_pipelines_match_full_fs_quad_bit_for_bit() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(160, 120);
+        let mk_bounds = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: w.into(),
+                height: h.into(),
+            },
+        };
+
+        let mut quads = Vec::new();
+        // 1. Opaque plain background.
+        let mut bg = solid_quad(
+            0.0,
+            0.0,
+            160.0,
+            120.0,
+            Hsla {
+                h: 0.6,
+                s: 0.3,
+                l: 0.15,
+                a: 1.0,
+            },
+        );
+        bg.border_color = gpui::transparent_black();
+        quads.push(bg);
+
+        // 2. Clipped translucent plain quad (bounds exceed clip mask on all sides).
+        let mut clipped_plain = solid_quad(
+            -20.0,
+            -10.0,
+            200.0,
+            140.0,
+            Hsla {
+                h: 0.1,
+                s: 0.8,
+                l: 0.5,
+                a: 0.4,
+            },
+        );
+        clipped_plain.border_color = gpui::transparent_black();
+        clipped_plain.content_mask = ContentMask {
+            bounds: mk_bounds(12.0, 14.0, 60.0, 40.0),
+        };
+        quads.push(clipped_plain);
+
+        // 3. Fractional-origin & half-pixel clipped plain quad.
+        let mut frac_plain = solid_quad(
+            20.5,
+            22.5,
+            50.0,
+            30.0,
+            Hsla {
+                h: 0.33,
+                s: 0.7,
+                l: 0.45,
+                a: 0.75,
+            },
+        );
+        frac_plain.border_color = gpui::transparent_black();
+        frac_plain.content_mask = ContentMask {
+            bounds: mk_bounds(24.0, 25.0, 20.5, 15.5),
+        };
+        quads.push(frac_plain);
+
+        // 4. Borderless rounded solid with varied radii, partially clipped.
+        let mut rounded = solid_quad(
+            60.0,
+            15.0,
+            85.0,
+            70.0,
+            Hsla {
+                h: 0.55,
+                s: 0.65,
+                l: 0.5,
+                a: 0.85,
+            },
+        );
+        rounded.border_color = gpui::transparent_black();
+        rounded.corner_radii = Corners {
+            top_left: 14.0.into(),
+            top_right: 6.0.into(),
+            bottom_right: 20.0.into(),
+            bottom_left: 0.0.into(),
+        };
+        rounded.content_mask = ContentMask {
+            bounds: mk_bounds(65.0, 10.0, 75.0, 75.0),
+        };
+        quads.push(rounded);
+
+        // 5. Pill rounded solid (radius > half_size) on half-pixel origin.
+        let mut pill = solid_quad(
+            15.5,
+            72.5,
+            64.0,
+            24.0,
+            Hsla {
+                h: 0.85,
+                s: 0.7,
+                l: 0.6,
+                a: 1.0,
+            },
+        );
+        pill.border_color = gpui::transparent_black();
+        pill.corner_radii = Corners {
+            top_left: 999.0.into(),
+            top_right: 999.0.into(),
+            bottom_right: 999.0.into(),
+            bottom_left: 999.0.into(),
+        };
+        quads.push(pill);
+
+        // 6. Zero-alpha transparent quad (must be a no-op).
+        let mut zero = solid_quad(0.0, 0.0, 160.0, 120.0, gpui::transparent_black());
+        zero.border_color = gpui::transparent_black();
+        quads.push(zero);
+
+        // 7. Bordered rounded + gradient + pattern + checkerboard quads (Full pipeline).
+        let mut bordered = solid_quad(90.0, 65.0, 58.0, 42.0, gpui::blue());
+        bordered.corner_radii = Corners {
+            top_left: 8.0.into(),
+            top_right: 8.0.into(),
+            bottom_right: 8.0.into(),
+            bottom_left: 8.0.into(),
+        };
+        bordered.border_widths = Edges {
+            top: 2.0.into(),
+            right: 2.0.into(),
+            bottom: 2.0.into(),
+            left: 2.0.into(),
+        };
+        bordered.border_color = gpui::white();
+        bordered.border_style = BorderStyle::Dashed;
+        quads.push(bordered);
+
+        let mut grad = solid_quad(8.0, 100.0, 70.0, 16.0, gpui::red());
+        grad.background = linear_gradient(
+            45.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::green(), 1.0),
+        );
+        quads.push(grad);
+
+        let mut slash = solid_quad(82.0, 100.0, 32.0, 16.0, gpui::red());
+        slash.background = gpui::pattern_slash(gpui::white(), 3.0, 3.0);
+        quads.push(slash);
+
+        let mut checker = solid_quad(118.0, 100.0, 32.0, 16.0, gpui::red());
+        checker.background = gpui::checkerboard(gpui::yellow(), 4.0);
+        quads.push(checker);
+
+        let mut scene = Scene::default();
+        for (idx, mut quad) in quads.iter().copied().enumerate() {
+            quad.order = idx as u32;
+            scene.insert_primitive(quad);
+        }
+        scene.finish();
+
+        // Render via the fast-path pipelines (`Scene` normal render).
+        let fast_image = renderer.render_scene_to_image(&scene, size)?;
+
+        // Render the exact same quads exclusively through the monolithic `pipelines.quads`.
+        renderer.ensure_render_target(size)?;
+        let target_view = renderer.render_target.as_ref().unwrap().view.clone();
+        let globals = GlobalParams {
+            viewport_size: [size.width.0 as f32, size.height.0 as f32],
+            premultiplied_alpha: 0,
+            pad: 0,
+        };
+        let gamma = GammaParams {
+            gamma_ratios: renderer.core.rendering_params.gamma_ratios,
+            grayscale_enhanced_contrast: renderer.core.rendering_params.grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast: renderer.core.rendering_params.subpixel_enhanced_contrast,
+            is_bgr: 0,
+            _pad: 0,
+        };
+        crate::fast::globals::write_globals(&mut renderer.core, &globals, &globals, &gamma);
+        let mut offset = 0u64;
+        let binding =
+            renderer
+                .core
+                .write_instance_binding("ref_quads", &mut offset, &scene.quads)?;
+        {
+            let resources = renderer.core.resources();
+            let mut encoder = resources
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ref") });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ref_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&resources.pipelines.quads);
+                crate::fast::rounded_clip::bind_unmasked(&mut pass, resources);
+                pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                pass.set_bind_group(1, &binding.bind_group, &[]);
+                pass.draw(0..4, 0..scene.quads.len() as u32);
+            }
+            resources.queue.submit(std::iter::once(encoder.finish()));
+        }
+        let ref_image = renderer.read_image()?;
+
+        let assert_identical = |label: &str, a_img: &image::RgbaImage, b_img: &image::RgbaImage| {
+            let mut max_diff = 0u8;
+            let mut diff_pixels = 0usize;
+            let mut first_mismatch = None;
+            for y in 0..size.height.0 as u32 {
+                for x in 0..size.width.0 as u32 {
+                    let a = a_img.get_pixel(x, y).0;
+                    let b = b_img.get_pixel(x, y).0;
+                    let d = a
+                        .iter()
+                        .zip(b)
+                        .map(|(x, y)| x.abs_diff(y))
+                        .max()
+                        .unwrap_or(0);
+                    if d > 0 {
+                        diff_pixels += 1;
+                        max_diff = max_diff.max(d);
+                        if first_mismatch.is_none() {
+                            first_mismatch = Some((x, y, a, b));
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                max_diff, 0,
+                "{label}: fast quad pipelines differed from fs_quad on {diff_pixels} pixels (max diff {max_diff}, first={first_mismatch:?})"
+            );
+        };
+        assert_identical("unmasked", &fast_image, &ref_image);
+
+        // Also verify the masked (`fast_rounded_clip`) fast-path pipelines match `fs_quad` bit-for-bit.
+        let clip_sets = vec![vec![crate::fast::rounded_clip::Clip::from_rect(
+            [10.0, 10.0, 150.0, 110.0],
+            [18.0, 18.0, 18.0, 18.0],
+        )]];
+        let (clip_group, clip_align) = {
+            let resources = renderer.core.resources();
+            resources.bind_group_layouts.fast_rounded_clip.clip_sets(
+                &resources.device,
+                &resources.queue,
+                &clip_sets,
+            )
+        };
+        let render_masked = |renderer: &mut WgpuHeadlessRenderer,
+                             use_fast: bool|
+         -> anyhow::Result<image::RgbaImage> {
+            let resources = renderer.core.resources();
+            let mut encoder =
+                resources
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("masked"),
+                    });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("masked_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_bind_group(3, &clip_group, &[clip_align]);
+                pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                pass.set_bind_group(1, &binding.bind_group, &[]);
+                if use_fast {
+                    for (idx, quad) in scene.quads.iter().enumerate() {
+                        let pipeline = match classify_quad(quad) {
+                            QuadPipelineKind::Invisible => continue,
+                            QuadPipelineKind::Plain => &resources.pipelines.plain_quads,
+                            QuadPipelineKind::RoundedSolid => {
+                                &resources.pipelines.rounded_solid_quads
+                            }
+                            QuadPipelineKind::Full => &resources.pipelines.quads,
+                        };
+                        pass.set_pipeline(pipeline);
+                        pass.draw(0..4, idx as u32..(idx as u32 + 1));
+                    }
+                } else {
+                    pass.set_pipeline(&resources.pipelines.quads);
+                    pass.draw(0..4, 0..scene.quads.len() as u32);
+                }
+            }
+            resources.queue.submit(std::iter::once(encoder.finish()));
+            renderer.read_image()
+        };
+        let fast_masked = render_masked(&mut renderer, true)?;
+        let ref_masked = render_masked(&mut renderer, false)?;
+        assert_identical("masked", &fast_masked, &ref_masked);
+        Ok(())
     }
 }
