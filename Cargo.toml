@@ -656,20 +656,16 @@ idna = "1.0"
 ignore = "0.4.22"
 # image's default features minus "avif", which only adds an encoder (rav1e);
 # decoding AVIF would additionally need the non-default "avif-native" feature.
+# Ghostex also leaves out dds, exr, ff, hdr, qoi and tga: rarely used pictures that cost over 1 MB installed.
+# pnm stays because the Linux clipboard hands pictures over in it. Keep Img::extensions() in step.
 image = { version = "0.25.1", default-features = false, features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
     "pnm",
-    "qoi",
     "rayon",
-    "tga",
     "tiff",
     "webp",
 ] }
