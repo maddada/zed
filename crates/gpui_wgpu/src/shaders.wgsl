@@ -440,7 +440,7 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             // Linear gradient background.
             // -90 degrees to match the CSS gradient angle.
             let angle = background.gradient_angle_or_pattern_height;
-            let radians = (angle % 360.0 - 90.0) * M_PI_F / 180.0;
+            let radians = (fmod(angle, 360.0) - 90.0) * M_PI_F / 180.0;
             var direction = vec2<f32>(cos(radians), sin(radians));
             let stop0_percentage = background.colors[0].percentage;
             let stop1_percentage = background.colors[1].percentage;
@@ -482,7 +482,7 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             // pattern slash
             let gradient_angle_or_pattern_height = background.gradient_angle_or_pattern_height;
             let pattern_width = (gradient_angle_or_pattern_height / 65535.0f) / 255.0f;
-            let pattern_interval = (gradient_angle_or_pattern_height % 65535.0f) / 255.0f;
+            let pattern_interval = fmod(gradient_angle_or_pattern_height, 65535.0f) / 255.0f;
             let pattern_height = pattern_width + pattern_interval;
             let stripe_angle = M_PI_F / 4.0;
             let pattern_period = pattern_height * sin(stripe_angle);
@@ -492,8 +492,8 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
             );
             let relative_position = position - bounds.origin;
             let rotated_point = rotation * relative_position;
-            let pattern = rotated_point.x % pattern_period;
-            let distance = min(pattern, pattern_period - pattern) - pattern_period * (pattern_width / pattern_height) /  2.0f;
+            let pattern = fmod(rotated_point.x, max(pattern_period, 1e-6));
+            let distance = min(pattern, pattern_period - pattern) - pattern_period * (pattern_width / max(pattern_height, 1e-6)) / 2.0f;
             background_color = solid_color;
             background_color.a *= saturate(0.5 - distance);
         }
@@ -504,7 +504,7 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
 
             let x_index = floor(relative_position.x / size);
             let y_index = floor(relative_position.y / size);
-            let should_be_colored = (x_index + y_index) % 2.0;
+            let should_be_colored = fmod(x_index + y_index, 2.0);
 
             background_color = solid_color;
             background_color.a *= saturate(should_be_colored);
@@ -538,13 +538,115 @@ struct QuadVarying {
     @location(5) @interpolate(flat) background_color1: vec4<f32>,
 }
 
+fn clip_bounds_conservative(bounds: Bounds, clip: Bounds) -> Bounds {
+    let c_min = max(bounds.origin, floor(clip.origin));
+    let c_max = min(bounds.origin + bounds.size, ceil(clip.origin + clip.size));
+    return Bounds(c_min, max(vec2<f32>(0.0), c_max - c_min));
+}
+
+fn clip_quad_vertex_position(vertex_id: u32, bounds: Bounds, clip: Bounds) -> vec2<f32> {
+    let c_min = max(bounds.origin, clip.origin);
+    let c_max = min(bounds.origin + bounds.size, clip.origin + clip.size);
+    if (c_max.x <= c_min.x || c_max.y <= c_min.y) {
+        return c_min;
+    }
+    return vec2<f32>(
+        select(c_min.x, c_max.x, (vertex_id & 1u) != 0u),
+        select(c_min.y, c_max.y, (vertex_id & 2u) != 0u),
+    );
+}
+
+struct PlainQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vs_plain_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PlainQuadVarying {
+    let quad = load_quad(instance_id);
+    let position = clip_quad_vertex_position(vertex_id, quad.bounds, quad.content_mask);
+
+    var out = PlainQuadVarying();
+    out.position = to_device_position_impl(position);
+    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    return out;
+}
+
+@fragment
+fn fs_plain_quad_unmasked(input: PlainQuadVarying) -> @location(0) vec4<f32> {
+    return input.color;
+}
+
+@fragment
+fn fs_plain_quad(input: PlainQuadVarying) -> @location(0) vec4<f32> {
+    return input.color;
+}
+
+struct RoundedSolidQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) premultiplied_color: vec4<f32>,
+    @location(2) @interpolate(flat) origin_half_size: vec4<f32>,
+    @location(3) @interpolate(flat) radii: vec4<f32>,
+}
+
+@vertex
+fn vs_rounded_solid_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> RoundedSolidQuadVarying {
+    let quad = load_quad(instance_id);
+    let position = clip_quad_vertex_position(vertex_id, quad.bounds, quad.content_mask);
+    let color = hsla_to_rgba(quad.background.solid);
+
+    var out = RoundedSolidQuadVarying();
+    out.position = to_device_position_impl(position);
+    out.color = color;
+    out.premultiplied_color = blend_color(color, 1.0);
+    out.origin_half_size = vec4<f32>(quad.bounds.origin, quad.bounds.size / 2.0);
+    out.radii = vec4<f32>(
+        quad.corner_radii.top_left,
+        quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right,
+        quad.corner_radii.bottom_left,
+    );
+    return out;
+}
+
+fn rounded_solid_quad_color(input: RoundedSolidQuadVarying) -> vec4<f32> {
+    let half_size = input.origin_half_size.zw;
+    let center_to_point = (input.position.xy - input.origin_half_size.xy) - half_size;
+    let corner_radius = select(
+        select(input.radii.z, input.radii.y, center_to_point.y < 0.0),
+        select(input.radii.w, input.radii.x, center_to_point.y < 0.0),
+        center_to_point.x < 0.0,
+    );
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let is_near_rounded_corner =
+        corner_center_to_point.x >= 0.0 && corner_center_to_point.y >= 0.0;
+    if (corner_to_point.x < 0.0 && corner_to_point.y < 0.0 && !is_near_rounded_corner) {
+        return input.premultiplied_color;
+    }
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    return blend_color(input.color, saturate(0.5 - outer_sdf));
+}
+
+@fragment
+fn fs_rounded_solid_quad_unmasked(input: RoundedSolidQuadVarying) -> @location(0) vec4<f32> {
+    return rounded_solid_quad_color(input);
+}
+
+@fragment
+fn fs_rounded_solid_quad(input: RoundedSolidQuadVarying) -> @location(0) vec4<f32> {
+    return rounded_solid_quad_color(input);
+}
+
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     let quad = load_quad(instance_id);
+    let clipped_bounds = clip_bounds_conservative(quad.bounds, quad.content_mask);
 
     var out = QuadVarying();
-    out.position = to_device_position(unit_vertex, quad.bounds);
+    out.position = to_device_position(unit_vertex, clipped_bounds);
 
     let gradient = prepare_gradient_color(
         quad.background.tag,
@@ -557,7 +659,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
     out.quad_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
+    out.clip_distances = distance_from_clip_rect(unit_vertex, clipped_bounds, quad.content_mask);
     return out;
 }
 
