@@ -1,6 +1,7 @@
 //! Opt-in native Windows regression checks. Run one case per process on an interactive desktop.
 //! Select `GPUI_NATIVE_CASE=paint_race`, `input_restore`, or `recovery`, and
 //! `GPUI_NATIVE_DCOMP=1` or `0`. Recovery additionally requires explicit reset opt-in.
+//! `queued_tasks_wait_for_window_callbacks` needs no variables.
 
 use gpui::{
     App, AppContext, Application, AsyncApp, Bounds, Context, InteractiveElement, IntoElement,
@@ -17,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::{ClientToScreen, GetUpdateRect},
     UI::{
         Input::KeyboardAndMouse::{
@@ -25,7 +26,8 @@ use windows::Win32::{
             MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEINPUT, SendInput,
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SetCursorPos,
+            DispatchMessageW, GetCursorPos, GetSystemMetrics, MSG, PM_REMOVE, PeekMessageW,
+            PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SetCursorPos, WM_CLOSE, WM_MOUSEMOVE,
         },
     },
 };
@@ -487,4 +489,94 @@ fn interactive_frame_lifecycle() {
         "native regression did not complete"
     );
     ACTIVE.store(false, Ordering::SeqCst);
+}
+
+/// Runs this thread's window messages for a while, as opening a window or a COM call can.
+fn pump_messages(duration: Duration) {
+    let start = Instant::now();
+    let mut message = MSG::default();
+    while start.elapsed() < duration {
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        }
+        std::thread::yield_now();
+    }
+}
+
+struct PumpingView {
+    pumps: Arc<AtomicUsize>,
+}
+impl Render for PumpingView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_mouse_move(cx.listener(|view, _, _, _| {
+                pump_messages(Duration::from_millis(100));
+                view.pumps.fetch_add(1, Ordering::SeqCst);
+            }))
+            .child("Queued tasks wait for window callbacks")
+    }
+}
+
+/// CDXC:PlatformSupport 2026-12-26 WHY:
+/// A timer that fired while a click or close handler ran window messages borrowed the App again
+/// and closed Ghostex, twice (#1926, #2421). Without the hold this test's process aborts; without
+/// the wake-up afterwards the one-shot timer never runs.
+#[test]
+#[ignore = "interactive desktop"]
+fn queued_tasks_wait_for_window_callbacks() {
+    static PASSED: AtomicBool = AtomicBool::new(false);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(30));
+        println!("FAIL watchdog: a queued task never ran");
+        std::process::exit(90);
+    });
+    Application::with_platform(Rc::new(crate::WindowsPlatform::new(false).unwrap())).run(|cx| {
+        cx.set_quit_mode(QuitMode::Explicit);
+        let pumps = Arc::new(AtomicUsize::new(0));
+        let view_pumps = pumps.clone();
+        let window = cx
+            .open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|_| PumpingView { pumps: view_pumps })
+            })
+            .unwrap();
+        let close_pumps = pumps.clone();
+        let hwnd = window
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, move |_, _| {
+                    pump_messages(Duration::from_millis(100));
+                    close_pumps.fetch_add(1, Ordering::SeqCst);
+                    false
+                });
+                native(window)
+            })
+            .unwrap();
+        cx.spawn(async move |cx| {
+            pause(cx, 1000).await;
+            for round in 0..10 {
+                let (message, position) = if round % 2 == 0 {
+                    (WM_MOUSEMOVE, LPARAM((60 + round) | (60 << 16)))
+                } else {
+                    (WM_CLOSE, LPARAM(0))
+                };
+                let before = pumps.load(Ordering::SeqCst);
+                unsafe { PostMessageW(Some(HWND(hwnd as _)), message, WPARAM(0), position) }
+                    .unwrap();
+                // This is the only timer, and it fires while the handler pumps. Nothing else is
+                // queued, so only the callback's own wake-up can run it.
+                let posted = Instant::now();
+                pause(cx, 30).await;
+                let waited = posted.elapsed();
+                // Panics when the App is still borrowed further up the stack.
+                cx.update(|_| ());
+                println!("round {round}: message {message:#x}, timer ran after {waited:?}");
+                assert_eq!(pumps.load(Ordering::SeqCst), before + 1);
+                assert!(waited >= Duration::from_millis(90) && waited < Duration::from_secs(1));
+            }
+            PASSED.store(true, Ordering::SeqCst);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(PASSED.load(Ordering::SeqCst));
 }
