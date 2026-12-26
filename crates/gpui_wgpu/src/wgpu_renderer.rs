@@ -202,12 +202,17 @@ pub(crate) fn classify_quad(quad: &gpui::Quad) -> QuadPipelineKind {
     {
         return QuadPipelineKind::Invisible;
     }
-    // Vertex-shader clamping matches `clip_distances < 0.0` at every pixel center (n + 0.5)
-    // except when the clip mask cuts the right or bottom edge at an exact half-integer.
+    // Vertex-shader clamping can differ from `clip_distances < 0.0` when a cutting
+    // clip edge is fractional (exact half-integer right/bottom edges or subpixel
+    // quantization near a pixel center), so route cutting non-integer clip edges to `Full`.
+    let clips_left = m.origin.x.0 > b.origin.x.0;
+    let clips_top = m.origin.y.0 > b.origin.y.0;
     let clips_right = m_right < b_right;
     let clips_bottom = m_bottom < b_bottom;
-    if (clips_right && (m_right - 0.5).fract() == 0.0)
-        || (clips_bottom && (m_bottom - 0.5).fract() == 0.0)
+    if (clips_left && m.origin.x.0.fract() != 0.0)
+        || (clips_top && m.origin.y.0.fract() != 0.0)
+        || (clips_right && m_right.fract() != 0.0)
+        || (clips_bottom && m_bottom.fract() != 0.0)
     {
         return QuadPipelineKind::Full;
     }
@@ -2963,7 +2968,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3272,10 +3276,32 @@ mod tests {
         invisible.background = gpui::transparent_black().into();
         assert_eq!(classify_quad(&invisible), QuadPipelineKind::Invisible);
 
-        // Exact half-pixel clip on right/bottom falls back to full fs_quad.
+        // Non-integer cutting clip edges (including near-half-pixel values that can snap
+        // under rasterizer subpixel quantization) fall back to full fs_quad on all four sides.
         let mut half_clip = q;
         half_clip.content_mask.bounds.size.width = 40.5.into();
         assert_eq!(classify_quad(&half_clip), QuadPipelineKind::Full);
+
+        let mut near_half_right = q;
+        near_half_right.content_mask.bounds.size.width = 40.5001.into();
+        assert_eq!(classify_quad(&near_half_right), QuadPipelineKind::Full);
+
+        let mut near_half_left = q;
+        near_half_left.content_mask.bounds.origin.x = 10.5001.into();
+        assert_eq!(classify_quad(&near_half_left), QuadPipelineKind::Full);
+
+        let mut frac_top = q;
+        frac_top.content_mask.bounds.origin.y = 20.25.into();
+        assert_eq!(classify_quad(&frac_top), QuadPipelineKind::Full);
+
+        let mut frac_bottom = q;
+        frac_bottom.content_mask.bounds.size.height = 30.75.into();
+        assert_eq!(classify_quad(&frac_bottom), QuadPipelineKind::Full);
+
+        // Unclipped fractional quad bounds stay on Plain (no cutting clip edge).
+        let mut unclipped_frac = solid_quad(10.5, 20.5, 40.25, 30.75, gpui::red());
+        unclipped_frac.border_color = gpui::transparent_black();
+        assert_eq!(classify_quad(&unclipped_frac), QuadPipelineKind::Plain);
 
         // Integer clip stays on Plain fast path.
         let mut int_clip = q;
@@ -3386,6 +3412,25 @@ mod tests {
         };
         quads.push(frac_plain);
 
+        // 3b. Near-half-integer cutting clip edges on all four sides (tests subpixel snap safety).
+        let mut near_half_plain = solid_quad(
+            8.0,
+            10.0,
+            50.0,
+            35.0,
+            Hsla {
+                h: 0.45,
+                s: 0.6,
+                l: 0.5,
+                a: 0.65,
+            },
+        );
+        near_half_plain.border_color = gpui::transparent_black();
+        near_half_plain.content_mask = ContentMask {
+            bounds: mk_bounds(10.5001, 12.5001, 30.0, 20.0),
+        };
+        quads.push(near_half_plain);
+
         // 4. Borderless rounded solid with varied radii, partially clipped.
         let mut rounded = solid_quad(
             60.0,
@@ -3479,60 +3524,6 @@ mod tests {
         }
         scene.finish();
 
-        // Render via the fast-path pipelines (`Scene` normal render).
-        let fast_image = renderer.render_scene_to_image(&scene, size)?;
-
-        // Render the exact same quads exclusively through the monolithic `pipelines.quads`.
-        renderer.ensure_render_target(size)?;
-        let target_view = renderer.render_target.as_ref().unwrap().view.clone();
-        let globals = GlobalParams {
-            viewport_size: [size.width.0 as f32, size.height.0 as f32],
-            premultiplied_alpha: 0,
-            pad: 0,
-        };
-        let gamma = GammaParams {
-            gamma_ratios: renderer.core.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: renderer.core.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: renderer.core.rendering_params.subpixel_enhanced_contrast,
-            is_bgr: 0,
-            _pad: 0,
-        };
-        crate::fast::globals::write_globals(&mut renderer.core, &globals, &globals, &gamma);
-        let mut offset = 0u64;
-        let binding =
-            renderer
-                .core
-                .write_instance_binding("ref_quads", &mut offset, &scene.quads)?;
-        {
-            let resources = renderer.core.resources();
-            let mut encoder = resources
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ref") });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ref_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                pass.set_pipeline(&resources.pipelines.quads);
-                crate::fast::rounded_clip::bind_unmasked(&mut pass, resources);
-                pass.set_bind_group(0, &resources.globals_bind_group, &[]);
-                pass.set_bind_group(1, &binding.bind_group, &[]);
-                pass.draw(0..4, 0..scene.quads.len() as u32);
-            }
-            resources.queue.submit(std::iter::once(encoder.finish()));
-        }
-        let ref_image = renderer.read_image()?;
-
         let assert_identical = |label: &str, a_img: &image::RgbaImage, b_img: &image::RgbaImage| {
             let mut max_diff = 0u8;
             let mut diff_pixels = 0usize;
@@ -3561,9 +3552,9 @@ mod tests {
                 "{label}: fast quad pipelines differed from fs_quad on {diff_pixels} pixels (max diff {max_diff}, first={first_mismatch:?})"
             );
         };
-        assert_identical("unmasked", &fast_image, &ref_image);
 
-        // Also verify the masked (`fast_rounded_clip`) fast-path pipelines match `fs_quad` bit-for-bit.
+        renderer.ensure_render_target(size)?;
+        let target_view = renderer.render_target.as_ref().unwrap().view.clone();
         let clip_sets = vec![vec![crate::fast::rounded_clip::Clip::from_rect(
             [10.0, 10.0, 150.0, 110.0],
             [18.0, 18.0, 18.0, 18.0],
@@ -3576,58 +3567,139 @@ mod tests {
                 &clip_sets,
             )
         };
-        let render_masked = |renderer: &mut WgpuHeadlessRenderer,
-                             use_fast: bool|
-         -> anyhow::Result<image::RgbaImage> {
-            let resources = renderer.core.resources();
-            let mut encoder =
-                resources
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("masked"),
-                    });
+
+        for (mode_label, premultiplied, clear) in [
+            ("straight", false, wgpu::Color::BLACK),
+            ("premultiplied", true, wgpu::Color::TRANSPARENT),
+        ] {
+            if premultiplied {
+                let core = &mut renderer.core;
+                core.resources.pipelines = WgpuRendererCore::create_pipelines(
+                    &core.resources.device,
+                    &core.resources.bind_group_layouts,
+                    core.target_format,
+                    wgpu::CompositeAlphaMode::PreMultiplied,
+                    core.rendering_params.path_sample_count,
+                    core.dual_source_blending,
+                    core.uses_webgl_instance_data,
+                );
+            }
+
+            // 1. Unmasked fast pipelines via `render_frame` vs monolithic `fs_quad`.
+            renderer
+                .core
+                .render_frame(&scene, &target_view, size, premultiplied, clear)?;
+            let fast_image = renderer.read_image()?;
+
+            let globals = GlobalParams {
+                viewport_size: [size.width.0 as f32, size.height.0 as f32],
+                premultiplied_alpha: premultiplied as u32,
+                pad: 0,
+            };
+            let gamma = GammaParams {
+                gamma_ratios: renderer.core.rendering_params.gamma_ratios,
+                grayscale_enhanced_contrast: renderer
+                    .core
+                    .rendering_params
+                    .grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast: renderer
+                    .core
+                    .rendering_params
+                    .subpixel_enhanced_contrast,
+                is_bgr: 0,
+                _pad: 0,
+            };
+            crate::fast::globals::write_globals(&mut renderer.core, &globals, &globals, &gamma);
+            let mut offset = 0u64;
+            let binding =
+                renderer
+                    .core
+                    .write_instance_binding("ref_quads", &mut offset, &scene.quads)?;
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("masked_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                pass.set_bind_group(3, &clip_group, &[clip_align]);
-                pass.set_bind_group(0, &resources.globals_bind_group, &[]);
-                pass.set_bind_group(1, &binding.bind_group, &[]);
-                if use_fast {
-                    for (idx, quad) in scene.quads.iter().enumerate() {
-                        let pipeline = match classify_quad(quad) {
-                            QuadPipelineKind::Invisible => continue,
-                            QuadPipelineKind::Plain => &resources.pipelines.plain_quads,
-                            QuadPipelineKind::RoundedSolid => {
-                                &resources.pipelines.rounded_solid_quads
-                            }
-                            QuadPipelineKind::Full => &resources.pipelines.quads,
-                        };
-                        pass.set_pipeline(pipeline);
-                        pass.draw(0..4, idx as u32..(idx as u32 + 1));
-                    }
-                } else {
+                let resources = renderer.core.resources();
+                let mut encoder = resources
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ref") });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ref_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
                     pass.set_pipeline(&resources.pipelines.quads);
+                    crate::fast::rounded_clip::bind_unmasked(&mut pass, resources);
+                    pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                    pass.set_bind_group(1, &binding.bind_group, &[]);
                     pass.draw(0..4, 0..scene.quads.len() as u32);
                 }
+                resources.queue.submit(std::iter::once(encoder.finish()));
             }
-            resources.queue.submit(std::iter::once(encoder.finish()));
-            renderer.read_image()
-        };
-        let fast_masked = render_masked(&mut renderer, true)?;
-        let ref_masked = render_masked(&mut renderer, false)?;
-        assert_identical("masked", &fast_masked, &ref_masked);
+            let ref_image = renderer.read_image()?;
+            assert_identical(&format!("{mode_label}_unmasked"), &fast_image, &ref_image);
+
+            // 2. Masked (`fast_rounded_clip`) fast pipelines vs monolithic `fs_quad`.
+            let render_masked = |renderer: &mut WgpuHeadlessRenderer,
+                                 use_fast: bool|
+             -> anyhow::Result<image::RgbaImage> {
+                let resources = renderer.core.resources();
+                let mut encoder =
+                    resources
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("masked"),
+                        });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("masked_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_bind_group(3, &clip_group, &[clip_align]);
+                    pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                    pass.set_bind_group(1, &binding.bind_group, &[]);
+                    if use_fast {
+                        for (idx, quad) in scene.quads.iter().enumerate() {
+                            let pipeline = match classify_quad(quad) {
+                                QuadPipelineKind::Invisible => continue,
+                                QuadPipelineKind::Plain => &resources.pipelines.plain_quads,
+                                QuadPipelineKind::RoundedSolid => {
+                                    &resources.pipelines.rounded_solid_quads
+                                }
+                                QuadPipelineKind::Full => &resources.pipelines.quads,
+                            };
+                            pass.set_pipeline(pipeline);
+                            pass.draw(0..4, idx as u32..(idx as u32 + 1));
+                        }
+                    } else {
+                        pass.set_pipeline(&resources.pipelines.quads);
+                        pass.draw(0..4, 0..scene.quads.len() as u32);
+                    }
+                }
+                resources.queue.submit(std::iter::once(encoder.finish()));
+                renderer.read_image()
+            };
+            let fast_masked = render_masked(&mut renderer, true)?;
+            let ref_masked = render_masked(&mut renderer, false)?;
+            assert_identical(&format!("{mode_label}_masked"), &fast_masked, &ref_masked);
+        }
         Ok(())
     }
 }
