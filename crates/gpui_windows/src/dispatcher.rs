@@ -27,6 +27,11 @@ use gpui::{
 
 thread_local! {
     static RUNNING_FOREGROUND_TASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many window callbacks are on this thread's stack.
+    static APP_CALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The wake-up a window callback held back: the platform window and its validation number.
+    static HELD_WAKE_UP: std::cell::Cell<Option<(HWND, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether a foreground task is running further up this thread's stack.
@@ -38,8 +43,56 @@ thread_local! {
 /// aborted the app as "panic in a function that cannot unwind", after `RefCell already borrowed`
 /// errors in the log. They stay queued instead: the outer `run_foreground_task` or size-move timer
 /// loop runs them once the running task returns, and a new task posts a fresh wake-up.
-pub(crate) fn is_running_foreground_task() -> bool {
-    RUNNING_FOREGROUND_TASK.get()
+///
+/// Window callbacks ([`AppCallback`]) borrow the App in the same way, so this is also true inside
+/// one of those.
+pub(crate) fn must_hold_foreground_tasks() -> bool {
+    RUNNING_FOREGROUND_TASK.get() || APP_CALLBACKS.get() > 0
+}
+
+/// Marks a window or platform callback that enters the App (input, resize, paint, close, launch)
+/// until it is dropped.
+///
+/// CDXC:PlatformSupport 2026-12-26 WHY:
+/// Windows can run window messages inside such a callback too (opening a window from a click pumps
+/// them), and a timer's task run there panicked on the borrowed App and closed Ghostex (#1926,
+/// #2421). The queued tasks wait for the callback. Unlike a foreground task, a callback has no loop
+/// that runs the queue afterwards, and the wake-up it swallowed is gone, so the outermost one posts
+/// a new wake-up when it ends; without it every timer would stall until the next task was queued.
+pub(crate) struct AppCallback(std::marker::PhantomData<*const ()>);
+
+impl AppCallback {
+    pub(crate) fn enter() -> Self {
+        APP_CALLBACKS.set(APP_CALLBACKS.get() + 1);
+        Self(std::marker::PhantomData)
+    }
+
+    /// Has the outermost callback on the stack, if there is one, wake the queue when it ends.
+    pub(crate) fn hold_wake_up(platform_window: HWND, validation_number: usize) {
+        if APP_CALLBACKS.get() > 0 {
+            HELD_WAKE_UP.set(Some((platform_window, validation_number)));
+        }
+    }
+}
+
+impl Drop for AppCallback {
+    fn drop(&mut self) {
+        let outer = APP_CALLBACKS.get() - 1;
+        APP_CALLBACKS.set(outer);
+        if outer == 0
+            && let Some((platform_window, validation_number)) = HELD_WAKE_UP.take()
+        {
+            unsafe {
+                PostMessageW(
+                    Some(platform_window),
+                    WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
+        }
+    }
 }
 
 pub(crate) struct WindowsDispatcher {

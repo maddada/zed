@@ -87,6 +87,12 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // Most handlers below enter the App, so queued tasks wait until the handler returns. The
+        // size-move timer runs those tasks, and a left press on the caption runs the system's move
+        // loop, where timers must go on; those two mark only the callbacks they call. The
+        // `DefWindowProcW` at the end stays outside for the same reason.
+        let callback = (!matches!(msg, WM_TIMER | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK))
+            .then(AppCallback::enter);
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -173,6 +179,7 @@ impl WindowsWindowInner {
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
+        drop(callback);
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -315,9 +322,10 @@ impl WindowsWindowInner {
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
-            // Inside a running task (a modal loop it entered), the task's own loop runs the queue.
+            // Inside a running task or window callback (a modal loop it entered), the queue waits
+            // for it to end.
             let mut runnables = self.main_receiver.clone().try_iter();
-            while !is_running_foreground_task()
+            while !must_hold_foreground_tasks()
                 && let Some(Ok(runnable)) = runnables.next()
             {
                 WindowsDispatcher::execute_foreground_runnable(runnable);
@@ -500,6 +508,8 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
+        // Key presses come straight from the message loop, not through `handle_msg`.
+        let _callback = AppCallback::enter();
         let handled = !func(input).propagate;
 
         self.state.callbacks.input.set(Some(func));
@@ -1186,7 +1196,10 @@ impl WindowsWindowInner {
                 click_count,
                 first_mouse: false,
             });
-            let handled = !func(input).propagate;
+            let handled = {
+                let _callback = AppCallback::enter();
+                !func(input).propagate
+            };
             self.state.callbacks.input.set(Some(func));
 
             if handled {
@@ -1254,6 +1267,7 @@ impl WindowsWindowInner {
                 .log_err()?;
         }
         let mut func = self.state.callbacks.input.take()?;
+        let _callback = AppCallback::enter();
         func(PlatformInput::MouseUp(MouseUpEvent {
             button: MouseButton::Left,
             position: logical_point(
@@ -1546,6 +1560,8 @@ impl WindowsWindowInner {
             crate::fast::frame_schedule::defer_draw(self, handle);
             return Some(0);
         };
+        // The size-move timer draws without `handle_msg`'s mark.
+        let _callback = AppCallback::enter();
         let mut request_frame = self.state.callbacks.request_frame.take()?;
         crate::fast::frame_schedule::validate_current_paint(handle);
         self.reveal_first_frame(handle);

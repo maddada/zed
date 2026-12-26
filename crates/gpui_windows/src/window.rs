@@ -1468,6 +1468,7 @@ struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
         if let Some(mut func) = self.0.state.callbacks.input.take() {
+            let _callback = AppCallback::enter();
             func(input);
             self.0.state.callbacks.input.set(Some(func));
         }

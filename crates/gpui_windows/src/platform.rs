@@ -599,7 +599,10 @@ impl Platform for WindowsPlatform {
         if !self.headless {
             self.connect_initially();
         }
-        on_finish_launching();
+        {
+            let _callback = AppCallback::enter();
+            on_finish_launching();
+        }
 
         let mut msg = MSG::default();
         unsafe {
@@ -1232,6 +1235,7 @@ impl WindowsPlatformInner {
     ) {
         let callback = project(&self.state.callbacks).take();
         if let Some(mut callback) = callback {
+            let _callback = AppCallback::enter();
             f(&mut callback);
             project(&self.state.callbacks).set(Some(callback));
         }
@@ -1348,10 +1352,15 @@ impl WindowsPlatformInner {
     fn run_foreground_task(&self) -> Option<isize> {
         const MAIN_TASK_TIMEOUT: u128 = 10;
 
-        if is_running_foreground_task() {
-            // A running task pumped this message; its loop runs the queue once it returns. Let the
-            // next task posted meanwhile wake the loop again.
+        if must_hold_foreground_tasks() {
+            // A running task or window callback pumped this message. A task's loop runs the queue
+            // once it returns; a callback posts the wake-up again. Let the next task posted
+            // meanwhile wake the loop again.
             self.dispatcher.wake_posted.store(false, Ordering::Release);
+            AppCallback::hold_wake_up(
+                self.dispatcher.platform_window_handle.as_raw(),
+                self.validation_number,
+            );
             return Some(0);
         }
         let start = std::time::Instant::now();
