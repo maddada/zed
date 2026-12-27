@@ -88,7 +88,7 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, keyboard::LinuxKeyboardMapper, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
@@ -1335,6 +1335,12 @@ impl WaylandConnection {
 impl WaylandConnection {
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
+    }
+
+    pub(crate) fn keyboard_mapper(&self) -> LinuxKeyboardMapper {
+        let state = self.0.borrow();
+        let keymap = state.keymap_state.as_ref();
+        keymap.map(LinuxKeyboardMapper::new).unwrap_or_default()
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
