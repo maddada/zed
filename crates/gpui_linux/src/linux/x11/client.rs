@@ -56,7 +56,10 @@ use crate::linux::{
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
-use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+use crate::linux::{
+    LinuxCommon, LinuxKeyboardLayout, X11Window, keyboard::LinuxKeyboardMapper,
+    modifiers_from_xinput_info,
+};
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -172,7 +175,14 @@ struct PointerDeviceState {
     /// Last time an `xwayland-pointer` emitted a fractional scroll step, keeping a touchpad
     /// gesture precise even if an individual frame happens to land on a whole increment.
     recent_fractional_scroll: Option<Instant>,
+    /// When two fingers last scrolled on a touchpad, until they lift.
+    fingers_scrolled: Option<Instant>,
 }
+
+/// Nothing for this long after the last of a two-finger scroll ends it: the end got lost, or it was
+/// a wheel with fine steps, which looks the same behind XWayland and never says that it stopped.
+/// Fingers that only rested start a new scroll when they go on.
+const FINGERS_LOST: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 struct ScrollAxisState {
@@ -1547,6 +1557,7 @@ impl X11Client {
                                 scroll_delta,
                                 modifiers,
                                 false,
+                                TouchPhase::Moved,
                             )));
                         }
                     }
@@ -1599,6 +1610,7 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
+                crate::fast::event_age::event_came(event.time);
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
@@ -1673,13 +1685,26 @@ impl X11Client {
                 state = self.0.borrow_mut();
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     let scroll = get_scroll_delta_and_update_state(pointer, &event);
+                    let touch_phase = finger_scroll_phase(pointer, scroll);
+                    if touch_phase == TouchPhase::Started {
+                        state.end_finger_scroll_when_quiet(event.sourceid, event.event, position);
+                    }
                     drop(state);
                     if let Some((scroll_delta, precise)) = scroll {
                         window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
                             position,
                             scroll_delta,
                             modifiers,
-                            precise,
+                            precise || touch_phase == TouchPhase::Ended,
+                            touch_phase,
+                        )));
+                    } else if touch_phase == TouchPhase::Ended {
+                        window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
+                            position,
+                            Point::default(),
+                            modifiers,
+                            true,
+                            touch_phase,
                         )));
                     }
                 }
@@ -1696,10 +1721,15 @@ impl X11Client {
                 state.restore_cursor_after_hide();
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
+                crate::fast::event_age::event_came(event.time);
                 let mut state = self.0.borrow_mut();
 
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                let mut fingers_scrolled = false;
+                for pointer in state.pointer_device_states.values_mut() {
+                    fingers_scrolled |= pointer.fingers_scrolled.take().is_some();
+                }
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
                 let position = point(
@@ -1718,6 +1748,15 @@ impl X11Client {
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
+                if fingers_scrolled {
+                    window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
+                        position,
+                        Point::default(),
+                        modifiers,
+                        true,
+                        TouchPhase::Ended,
+                    )));
+                }
                 window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
                     pressed_button,
                     position,
@@ -2091,6 +2130,10 @@ impl X11Client {
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         let state = self.0.borrow();
         Box::new(state.keyboard_layout.clone())
+    }
+
+    pub(crate) fn keyboard_mapper(&self) -> LinuxKeyboardMapper {
+        LinuxKeyboardMapper::new(&self.0.borrow().xkb)
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -2544,6 +2587,56 @@ impl X11ClientState {
                 last_checked: Instant::now(),
             });
         }
+    }
+
+    fn end_finger_scroll_when_quiet(
+        &self,
+        device: xinput::DeviceId,
+        x_window: xproto::Window,
+        position: Point<Pixels>,
+    ) {
+        let this = self.this.clone();
+        self.loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(FINGERS_LOST),
+                move |_, (), _| {
+                    let Some(client) = this.get_client() else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    // While a frame took long, the fingers' next events may have been waiting.
+                    let xcb_connection = client.0.borrow().xcb_connection.clone();
+                    client.process_x11_events(&xcb_connection).log_err();
+
+                    let mut state = client.0.borrow_mut();
+                    let modifiers = state.modifiers;
+                    let Some(pointer) = state.pointer_device_states.get_mut(&device) else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    let Some(last) = pointer.fingers_scrolled else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    if last.elapsed() < FINGERS_LOST {
+                        return calloop::timer::TimeoutAction::ToInstant(last + FINGERS_LOST);
+                    }
+                    pointer.fingers_scrolled = None;
+                    drop(state);
+                    if let Some(window) = client
+                        .get_window(x_window)
+                        .or_else(|| crate::fast::composition::x11::pointer_window(x_window))
+                    {
+                        window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
+                            position,
+                            Point::default(),
+                            modifiers,
+                            true,
+                            TouchPhase::Ended,
+                        )));
+                    }
+                    calloop::timer::TimeoutAction::Drop
+                },
+            )
+            .map_err(|err| anyhow!("Failed to initialize finger scroll timer: {err:?}"))
+            .log_err();
     }
 
     #[must_use]
@@ -3225,9 +3318,13 @@ fn current_pointer_device_states(
                             horizontal: horizontal.unwrap_or_else(Default::default),
                             vertical: vertical.unwrap_or_else(Default::default),
                             is_touchpad: touchpads.contains(&info.deviceid),
-                            is_xwayland_pointer: info.name.starts_with(b"xwayland-pointer"),
+                            // Scrolls come from the relative one where the compositor has relative
+                            // motion, which is nearly every one.
+                            is_xwayland_pointer: info.name.starts_with(b"xwayland-pointer")
+                                || info.name.starts_with(b"xwayland-relative-pointer"),
                             recent_fractional_scroll: old_state
                                 .and_then(|state| state.recent_fractional_scroll),
+                            fingers_scrolled: old_state.and_then(|state| state.fingers_scrolled),
                         },
                     ))
                 }
@@ -3269,6 +3366,34 @@ fn reset_pointer_device_scroll_positions(pointer: &mut PointerDeviceState) {
     pointer.horizontal.scroll_value = None;
     pointer.vertical.scroll_value = None;
     pointer.recent_fractional_scroll = None;
+}
+
+/// Where two fingers on a touchpad are in their scroll, by what a motion event said of it. Drivers
+/// say that they lifted with a scroll of nothing.
+fn finger_scroll_phase(
+    pointer: &mut PointerDeviceState,
+    scroll: Option<(Point<f32>, bool)>,
+) -> TouchPhase {
+    let now = Instant::now();
+    let since = |last: Instant| now.saturating_duration_since(last);
+    match (scroll, pointer.fingers_scrolled) {
+        (Some((delta, _)), Some(_)) if delta == Point::default() => {
+            pointer.fingers_scrolled = None;
+            TouchPhase::Ended
+        }
+        (None, Some(last)) if since(last) > FINGERS_LOST => {
+            pointer.fingers_scrolled = None;
+            TouchPhase::Ended
+        }
+        (Some((delta, true)), last) if delta != Point::default() => {
+            pointer.fingers_scrolled = Some(now);
+            match last {
+                Some(_) => TouchPhase::Moved,
+                None => TouchPhase::Started,
+            }
+        }
+        _ => TouchPhase::Moved,
+    }
 }
 
 /// Returns the scroll delta (in lines) and whether it came from a pixel-precise touchpad gesture,
@@ -3341,6 +3466,7 @@ fn make_scroll_wheel_event(
     scroll_delta: Point<f32>,
     modifiers: Modifiers,
     precise: bool,
+    touch_phase: TouchPhase,
 ) -> gpui::ScrollEvent {
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
     let delta = if modifiers.shift {
@@ -3367,7 +3493,7 @@ fn make_scroll_wheel_event(
         position,
         delta,
         modifiers,
-        touch_phase: TouchPhase::default(),
+        touch_phase,
         source: gpui::ScrollSource::Pointer,
     }
 }
