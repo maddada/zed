@@ -151,6 +151,8 @@ struct DirectManipulationEventHandler {
     last_x_offset: Cell<f32>,
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
+    /// Ghostex: the fingers left the touchpad and the scroll only coasts.
+    lifted: Cell<bool>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
     fast_frame_request: Arc<crate::fast::frame_schedule::FrameRequest>,
 }
@@ -170,6 +172,7 @@ impl DirectManipulationEventHandler {
             last_x_offset: Cell::new(0.0),
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
+            lifted: Cell::new(false),
             pending_events,
             fast_frame_request,
         }
@@ -178,7 +181,9 @@ impl DirectManipulationEventHandler {
     fn end_gesture(&self) {
         let position = self.mouse_position();
         let modifiers = current_modifiers();
+        let lifted = self.lifted.take();
         match self.gesture_kind.get() {
+            GestureKind::Scroll if lifted => {}
             GestureKind::Scroll => {
                 self.pending_events
                     .borrow_mut()
@@ -227,6 +232,18 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
             return Ok(());
         }
         crate::fast::frame_schedule::FrameRequest::request(&self.fast_frame_request);
+
+        // Ghostex: a scroll ends when the fingers leave, as on macOS and Wayland, and its coasting
+        // follows as `Moved`. The end used to come after the coasting, so whatever settles when a
+        // swipe ends (the panes of Ghostex Flow) stood between two places for that long.
+        if current == DIRECTMANIPULATION_INERTIA
+            && previous == DIRECTMANIPULATION_RUNNING
+            && self.gesture_kind.get() == GestureKind::Scroll
+        {
+            self.end_gesture();
+            self.gesture_kind.set(GestureKind::Scroll);
+            self.lifted.set(true);
+        }
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
