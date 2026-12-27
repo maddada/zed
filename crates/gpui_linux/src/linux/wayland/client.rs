@@ -93,7 +93,10 @@ use crate::linux::{
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, offered_mime_types},
+        clipboard::{
+            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, PreparedRead, decode_prepared_read,
+            offered_mime_types,
+        },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -102,13 +105,13 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    AnyWindowHandle, Bounds, Capslock, ClipboardItem, ClipboardReadError, CursorStyle,
+    DevicePixels, ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor,
+    GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout,
+    PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, Task,
+    TouchEvent, TouchId, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -1224,7 +1227,7 @@ impl WaylandConnection {
             enter_token: None,
             cursor_style: None,
             cursor_hidden_window: None,
-            clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard: Clipboard::new(conn.clone(), background_executor.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -1589,8 +1592,66 @@ impl WaylandConnection {
         self.0.borrow_mut().clipboard.read_primary()
     }
 
+    pub(crate) fn read_from_primary_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.read_offer_async(true)
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
         self.0.borrow_mut().clipboard.read()
+    }
+
+    pub(crate) fn read_from_clipboard_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.read_offer_async(false)
+    }
+
+    fn read_offer_async(
+        &self,
+        primary: bool,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let (prepared, background, foreground) = {
+            let state = self.0.borrow();
+            let prepared = if primary {
+                state.clipboard.prepare_primary_read()
+            } else {
+                state.clipboard.prepare_read()
+            };
+            let common = state.common.borrow();
+            (
+                prepared,
+                common.background_executor.clone(),
+                common.foreground_executor.clone(),
+            )
+        };
+        match prepared {
+            PreparedRead::Ready(item) => Task::ready(Ok(item)),
+            PreparedRead::Pending {
+                fd,
+                format,
+                generation,
+            } => {
+                let weak = Rc::downgrade(&self.0);
+                let read_task =
+                    background.spawn(async move { decode_prepared_read(fd, format) });
+                foreground.spawn(async move {
+                    let item = read_task.await;
+                    if let (Some(item_ref), Some(state)) = (&item, weak.upgrade()) {
+                        let mut state = state.borrow_mut();
+                        if primary {
+                            state
+                                .clipboard
+                                .cache_primary_read(generation, item_ref.clone());
+                        } else {
+                            state.clipboard.cache_read(generation, item_ref.clone());
+                        }
+                    }
+                    Ok(item)
+                })
+            }
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

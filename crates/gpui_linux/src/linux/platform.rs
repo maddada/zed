@@ -9,9 +9,9 @@ use std::{
 use std::{
     ffi::OsString,
     fs::File,
-    io::Read as _,
-    os::fd::{AsFd, AsRawFd},
-    time::Duration,
+    io::{Read as _, Write as _},
+    os::fd::{AsFd, AsRawFd, FromRawFd as _, IntoRawFd as _, OwnedFd},
+    time::{Duration, Instant},
 };
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -36,11 +36,11 @@ use crate::linux::{
     select_backends,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardReadError,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -1215,8 +1215,16 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().read_from_primary()
     }
 
+    fn read_from_primary_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.connection.borrow().read_from_primary_async()
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.connection.borrow().read_from_clipboard()
+    }
+
+    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.connection.borrow().read_from_clipboard_async()
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1365,6 +1373,130 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const CLIPBOARD_CHUNK_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const CLIPBOARD_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "wayland")]
+pub(super) const CLIPBOARD_WRITE_CHUNK_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "wayland")]
+pub(super) const CLIPBOARD_WRITE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(feature = "wayland")]
+#[derive(Debug)]
+pub(super) enum PipeReadError {
+    TimedOut,
+    TooLarge,
+    Io(anyhow::Error),
+}
+
+#[cfg(feature = "wayland")]
+pub(super) fn read_fd_bounded(
+    mut fd: filedescriptor::FileDescriptor,
+    chunk_timeout: Duration,
+    total_timeout: Duration,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, PipeReadError> {
+    fd.set_non_blocking(true)
+        .map_err(|err| PipeReadError::Io(err.into()))?;
+    let deadline = Instant::now() + total_timeout;
+    let mut buffer = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let remaining_total = deadline.saturating_duration_since(Instant::now());
+        if remaining_total.is_zero() {
+            return Err(PipeReadError::TimedOut);
+        }
+        let wait = chunk_timeout.min(remaining_total);
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: fd.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        let ready = match filedescriptor::poll(&mut poll_fds, Some(wait)) {
+            Ok(ready) => ready,
+            Err(filedescriptor::Error::Poll(err))
+                if err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(err) => return Err(PipeReadError::Io(err.into())),
+        };
+        if ready == 0 {
+            return Err(PipeReadError::TimedOut);
+        }
+        match fd.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(len) => {
+                if buffer.len().saturating_add(len) > max_bytes {
+                    return Err(PipeReadError::TooLarge);
+                }
+                buffer.extend_from_slice(&chunk[..len]);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(PipeReadError::Io(err.into())),
+        }
+    }
+}
+
+#[cfg(feature = "wayland")]
+pub(super) fn write_fd_bounded(
+    fd: OwnedFd,
+    bytes: &[u8],
+    chunk_timeout: Duration,
+    total_timeout: Duration,
+) {
+    // SAFETY: `fd` is an owned file descriptor transferred into `FileDescriptor`, which closes it on drop.
+    let mut fd = unsafe { filedescriptor::FileDescriptor::from_raw_fd(fd.into_raw_fd()) };
+    if fd.set_non_blocking(true).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + total_timeout;
+    let mut written = 0;
+    while written < bytes.len() {
+        let remaining_total = deadline.saturating_duration_since(Instant::now());
+        if remaining_total.is_zero() {
+            return;
+        }
+        let wait = chunk_timeout.min(remaining_total);
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: fd.as_raw_fd(),
+            events: filedescriptor::POLLOUT,
+            revents: 0,
+        }];
+        let ready = match filedescriptor::poll(&mut poll_fds, Some(wait)) {
+            Ok(ready) => ready,
+            Err(filedescriptor::Error::Poll(err))
+                if err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        };
+        if ready == 0 {
+            return;
+        }
+        if (poll_fds[0].revents
+            & (filedescriptor::POLLERR | filedescriptor::POLLHUP | libc::POLLNVAL))
+            != 0
+        {
+            return;
+        }
+        match fd.write(&bytes[written..]) {
+            Ok(0) => return,
+            Ok(len) => written += len,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn read_fd_with_timeout(
@@ -2062,6 +2194,80 @@ mod tests {
             let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, payload);
+        }
+
+        #[cfg(feature = "wayland")]
+        #[test]
+        fn bounded_read_enforces_size_limit_and_total_deadline() {
+            use super::super::{PipeReadError, read_fd_bounded};
+
+            // Exceeding max_bytes aborts immediately with TooLarge.
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let writer = std::thread::spawn({
+                let mut write = pipe.write;
+                move || {
+                    let _ = write.write_all(&[b'a'; 128 * 1024]);
+                }
+            });
+            let err = read_fd_bounded(
+                pipe.read,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                32 * 1024,
+            )
+            .unwrap_err();
+            let _ = writer.join();
+            assert!(matches!(err, PipeReadError::TooLarge));
+
+            // Slow dripper exceeds total_timeout even when each chunk arrives within chunk_timeout.
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let writer = std::thread::spawn({
+                let mut write = pipe.write;
+                move || {
+                    for _ in 0..20 {
+                        std::thread::sleep(Duration::from_millis(25));
+                        if write.write_all(b"x").is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let started = Instant::now();
+            let err = read_fd_bounded(
+                pipe.read,
+                Duration::from_millis(200),
+                Duration::from_millis(120),
+                1024 * 1024,
+            )
+            .unwrap_err();
+            let elapsed = started.elapsed();
+            let _ = writer.join();
+            assert!(matches!(err, PipeReadError::TimedOut));
+            assert!(elapsed < Duration::from_millis(400));
+        }
+
+        #[cfg(feature = "wayland")]
+        #[test]
+        fn bounded_write_does_not_hang_on_stalled_reader() {
+            use super::super::write_fd_bounded;
+            use std::os::fd::{FromRawFd as _, IntoRawFd as _, OwnedFd};
+
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let _stalled_reader = pipe.read;
+            // SAFETY: pipe.write is an owned pipe write end.
+            let owned_write = unsafe { OwnedFd::from_raw_fd(pipe.write.into_raw_fd()) };
+            // Larger than Linux's 64 KiB pipe buffer so blocking writes would stall forever.
+            let payload = vec![b'w'; 512 * 1024];
+            let started = Instant::now();
+            write_fd_bounded(
+                owned_write,
+                &payload,
+                Duration::from_millis(80),
+                Duration::from_millis(150),
+            );
+            let elapsed = started.elapsed();
+            assert!(elapsed >= Duration::from_millis(70));
+            assert!(elapsed < Duration::from_millis(500));
         }
     }
 }

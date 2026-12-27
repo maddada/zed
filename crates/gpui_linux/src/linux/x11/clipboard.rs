@@ -21,9 +21,10 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
+    os::fd::AsRawFd,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     thread_local,
@@ -37,15 +38,18 @@ use x11rb::{
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, WindowClass,
         },
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
+use crate::linux::platform::{
+    CLIPBOARD_CHUNK_TIMEOUT, CLIPBOARD_MAX_BYTES, CLIPBOARD_TOTAL_TIMEOUT,
+};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
@@ -98,10 +102,17 @@ thread_local! {
     static ATOM_NAME_CACHE: RefCell<HashMap<Atom, &'static str>> = Default::default();
 }
 
-// Some clipboard items, like images, may take a very long time to produce a
-// `SelectionNotify`. Multiple seconds long.
-const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
-const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+const SELECTION_NOTIFY_TIMEOUT: Duration = CLIPBOARD_CHUNK_TIMEOUT;
+const INCR_CHUNK_TIMEOUT: Duration = CLIPBOARD_CHUNK_TIMEOUT;
+const TOTAL_READ_TIMEOUT: Duration = CLIPBOARD_TOTAL_TIMEOUT;
+const MAX_CLIPBOARD_BYTES: usize = CLIPBOARD_MAX_BYTES;
+/// Cap pre-allocation from untrusted INCR length hints so a huge hint cannot OOM.
+const MAX_INCR_INITIAL_RESERVE: usize = 1024 * 1024;
+/// Serve payloads larger than 256 KiB via X11 INCR so we never exceed server max request length.
+const X11_INCR_CHUNK_BYTES: usize = 256 * 1024;
+const X11_INCR_WRITE_CHUNK_TIMEOUT: Duration = Duration::from_secs(3);
+const X11_INCR_WRITE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_INCR_SENDS: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -112,7 +123,8 @@ enum ManagerHandoverState {
 
 struct GlobalClipboard {
     inner: Arc<Inner>,
-
+    /// Number of live [`Clipboard`] handles (independent of transient background [`ClipboardReader`] clones).
+    live_handles: usize,
     /// Join handle to the thread which serves selection requests.
     server_handle: JoinHandle<()>,
 }
@@ -138,6 +150,7 @@ struct Inner {
     handover_cv: Condvar,
 
     serve_stopped: AtomicBool,
+    active_incr_sends: Arc<AtomicUsize>,
 }
 
 impl XContext {
@@ -186,6 +199,7 @@ impl XContext {
 #[derive(Default)]
 struct Selection {
     data: RwLock<Option<Vec<ClipboardData>>>,
+    item: RwLock<Option<ClipboardItem>>,
     /// Mutex around nothing to use with the below condvar.
     mutex: Mutex<()>,
     /// A condvar that is notified when the contents of this clipboard are changed.
@@ -208,6 +222,31 @@ enum ReadSelNotifyResult {
     EventNotRecognized,
 }
 
+/// Polls an X11 connection for the next event until `deadline` expires.
+fn wait_for_x11_event(conn: &RustConnection, deadline: Instant) -> Result<Option<Event>> {
+    loop {
+        if let Some(event) = conn.poll_for_event().map_err(into_unknown)? {
+            return Ok(Some(event));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        match filedescriptor::poll(&mut poll_fds, Some(remaining)) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(filedescriptor::Error::Poll(err))
+                if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(into_unknown(err)),
+        }
+    }
+}
+
 impl Inner {
     fn new(display: &str) -> Result<Self> {
         let server = XContext::new(display)?;
@@ -226,12 +265,14 @@ impl Inner {
             handover_state: Mutex::new(ManagerHandoverState::Idle),
             handover_cv: Condvar::new(),
             serve_stopped: AtomicBool::new(false),
+            active_incr_sends: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     fn write(
         &self,
         data: Vec<ClipboardData>,
+        item: ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
@@ -256,9 +297,10 @@ impl Inner {
         let selection = self.selection_of(selection);
         let mut data_guard = selection.data.write();
         *data_guard = Some(data);
+        *selection.item.write() = Some(item);
 
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
-        // dropping the `data_guard` and calling `wait[_for]` and that we don't we wake other
+        // dropping the `data_guard` and calling `wait[_for]` and that we don't wake other
         // threads in that position.
         let mut guard = selection.mutex.lock();
 
@@ -281,12 +323,46 @@ impl Inner {
         Ok(())
     }
 
+    /// Returns our cached item directly if we still own `selection` on `conn`.
+    fn own_item_if_owner(
+        &self,
+        conn: &RustConnection,
+        selection: ClipboardKind,
+    ) -> Result<Option<ClipboardItem>> {
+        let owner = conn
+            .get_selection_owner(self.atom_of(selection))
+            .map_err(into_unknown)?
+            .reply()
+            .map_err(into_unknown)?
+            .owner;
+        if owner == self.server.win_id {
+            Ok(self.selection_of(selection).item.read().clone())
+        } else {
+            Ok(None)
+        }
+    }
+
     /// `formats` must be a slice of atoms, where each atom represents a target format.
     /// The first format from `formats`, which the clipboard owner supports will be the
     /// format of the return value.
-    fn read(&self, formats: &[Atom], selection: ClipboardKind) -> Result<ClipboardData> {
-        // if we are the current owner, we can get the current clipboard ourselves
-        if self.is_owner(selection)? {
+    fn read_with_context(
+        &self,
+        reader: &XContext,
+        formats: &[Atom],
+        selection: ClipboardKind,
+    ) -> Result<ClipboardData> {
+        let owner = reader
+            .conn
+            .get_selection_owner(self.atom_of(selection))
+            .map_err(into_unknown)?
+            .reply()
+            .map_err(into_unknown)?
+            .owner;
+        if owner == NONE {
+            return Err(Error::ContentNotAvailable);
+        }
+        // If we are the current owner, read directly from our local buffer.
+        if owner == self.server.win_id {
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
                 for data in data_list {
@@ -299,14 +375,9 @@ impl Inner {
             }
             return Err(Error::ContentNotAvailable);
         }
-        let reader = XContext::new(&self.display)?;
 
         let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
-                Err(err) => {
-                    log::trace!("Clipboard TARGETS query failed with {err:?}");
-                    None
-                }
+            match self.read_single(reader, selection, self.atoms.TARGETS) {
                 Ok(ClipboardData { bytes, format }) => {
                     if format == self.atoms.ATOM {
                         let available_formats = Self::parse_formats(&bytes);
@@ -321,10 +392,20 @@ impl Inner {
                         None
                     }
                 }
+                Err(Error::ContentNotAvailable) => {
+                    // Owner actively refused TARGETS (property == NONE); fall back to probing formats.
+                    None
+                }
+                Err(err) => {
+                    // Unresponsive owner, closed owner, or oversized payload: never multiply
+                    // the wait by probing every remaining format.
+                    log::debug!("Clipboard TARGETS query aborted: {err:?}");
+                    return Err(err);
+                }
             };
 
         if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
+            let data = self.read_single(reader, selection, format)?;
             if !formats.contains(&data.format) {
                 // This shouldn't happen since the format is from the TARGETS list.
                 log::trace!(
@@ -339,7 +420,7 @@ impl Inner {
 
         log::trace!("Falling back on attempting to convert clipboard to each format.");
         for format in formats {
-            match self.read_single(&reader, selection, *format) {
+            match self.read_single(reader, selection, *format) {
                 Ok(data) => {
                     if formats.contains(&data.format) {
                         return Ok(data);
@@ -356,7 +437,7 @@ impl Inner {
                     continue;
                 }
                 Err(e) => {
-                    log::trace!("Conversion to {} failed: {}", self.atom_name(*format), e);
+                    log::debug!("Conversion to {} aborted: {e:?}", self.atom_name(*format));
                     return Err(e);
                 }
             }
@@ -372,87 +453,127 @@ impl Inner {
             .collect()
     }
 
+    fn cleanup_reader_property(&self, reader: &XContext) {
+        let _ = reader
+            .conn
+            .delete_property(reader.win_id, self.atoms.ARBOARD_CLIPBOARD);
+        let _ = reader.conn.flush();
+    }
+
     fn read_single(
         &self,
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
     ) -> Result<ClipboardData> {
+        let selection_atom = self.atom_of(selection);
+        let owner = reader
+            .conn
+            .get_selection_owner(selection_atom)
+            .map_err(into_unknown)?
+            .reply()
+            .map_err(into_unknown)?
+            .owner;
+        if owner == NONE {
+            return Err(Error::ContentNotAvailable);
+        }
+
+        // Watch the selection owner for DestroyNotify so an owner that quits halfway
+        // aborts the transfer right away instead of waiting for a timeout.
+        let _ = reader.conn.change_window_attributes(
+            owner,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        );
+
         // Delete the property so that we can detect (using property notify)
-        // when the selection owner receives our request.
+        // when the selection owner writes our requested data.
         reader
             .conn
             .delete_property(reader.win_id, self.atoms.ARBOARD_CLIPBOARD)
             .map_err(into_unknown)?;
 
-        // request to convert the clipboard selection to our data type(s)
+        // Request to convert the clipboard selection to our target format.
         reader
             .conn
             .convert_selection(
                 reader.win_id,
-                self.atom_of(selection),
+                selection_atom,
                 target_format,
                 self.atoms.ARBOARD_CLIPBOARD,
                 Time::CURRENT_TIME,
             )
             .map_err(into_unknown)?;
-        reader.conn.sync().map_err(into_unknown)?;
+        reader.conn.flush().map_err(into_unknown)?;
 
         log::trace!("Finished `convert_selection`");
 
         let mut incr_data: Vec<u8> = Vec::new();
         let mut using_incr = false;
 
-        let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
+        let started = Instant::now();
+        let total_deadline = started + TOTAL_READ_TIMEOUT;
+        let mut chunk_deadline = (started + SELECTION_NOTIFY_TIMEOUT).min(total_deadline);
 
-        while Instant::now() < timeout_end {
-            let event = reader.conn.poll_for_event().map_err(into_unknown)?;
-            let event = match event {
-                Some(e) => e,
-                None => {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
+        loop {
+            let deadline = chunk_deadline.min(total_deadline);
+            let Some(event) = wait_for_x11_event(&reader.conn, deadline)? else {
+                self.cleanup_reader_property(reader);
+                log::warn!("X11 clipboard read timed out");
+                return Err(Error::TimedOut);
             };
             match event {
+                Event::DestroyNotify(event) if event.window == owner => {
+                    self.cleanup_reader_property(reader);
+                    log::debug!("X11 clipboard owner window closed during transfer");
+                    return Err(Error::OwnerClosed);
+                }
                 // The first response after requesting a selection.
                 Event::SelectionNotify(event) => {
                     log::trace!("Read SelectionNotify");
                     let result = self.handle_read_selection_notify(
                         reader,
+                        selection_atom,
                         target_format,
                         &mut using_incr,
                         &mut incr_data,
                         event,
-                    )?;
+                    );
                     match result {
-                        ReadSelNotifyResult::GotData(data) => return Ok(data),
-                        ReadSelNotifyResult::IncrStarted => {
-                            // This means we received an indication that an the
-                            // data is going to be sent INCRementally. Let's
-                            // reset our timeout.
-                            timeout_end += SHORT_TIMEOUT_DUR;
+                        Ok(ReadSelNotifyResult::GotData(data)) => return Ok(data),
+                        Ok(ReadSelNotifyResult::IncrStarted) => {
+                            chunk_deadline =
+                                (Instant::now() + INCR_CHUNK_TIMEOUT).min(total_deadline);
                         }
-                        ReadSelNotifyResult::EventNotRecognized => (),
+                        Ok(ReadSelNotifyResult::EventNotRecognized) => (),
+                        Err(err) => {
+                            self.cleanup_reader_property(reader);
+                            return Err(err);
+                        }
                     }
                 }
                 // If the previous SelectionNotify event specified that the data
                 // will be sent in INCR segments, each segment is transferred in
                 // a PropertyNotify event.
                 Event::PropertyNotify(event) => {
-                    let result = self.handle_read_property_notify(
+                    match self.handle_read_property_notify(
                         reader,
-                        target_format,
                         using_incr,
                         &mut incr_data,
-                        &mut timeout_end,
+                        &mut chunk_deadline,
+                        total_deadline,
                         event,
-                    )?;
-                    if result {
-                        return Ok(ClipboardData {
-                            bytes: incr_data,
-                            format: target_format,
-                        });
+                    ) {
+                        Ok(true) => {
+                            return Ok(ClipboardData {
+                                bytes: incr_data,
+                                format: target_format,
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.cleanup_reader_property(reader);
+                            return Err(err);
+                        }
                     }
                 }
                 _ => log::trace!(
@@ -461,8 +582,6 @@ impl Inner {
                 ),
             }
         }
-        log::info!("Time-out hit while reading the clipboard.");
-        Err(Error::ContentNotAvailable)
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -536,77 +655,62 @@ impl Inner {
     fn handle_read_selection_notify(
         &self,
         reader: &XContext,
+        selection_atom: Atom,
         target_format: u32,
         using_incr: &mut bool,
         incr_data: &mut Vec<u8>,
         event: SelectionNotifyEvent,
     ) -> Result<ReadSelNotifyResult> {
-        // The property being set to NONE means that the `convert_selection`
-        // failed.
-
-        // According to: https://tronche.com/gui/x/icccm/sec-2.html#s-2.4
-        // the target must be set to the same as what we requested.
-        if event.property == NONE || event.target != target_format {
-            return Err(Error::ContentNotAvailable);
-        }
-        if self.kind_of(event.selection).is_none() {
-            log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
-            );
+        if event.selection != selection_atom || event.target != target_format {
             return Ok(ReadSelNotifyResult::EventNotRecognized);
+        }
+        // The property being set to NONE means that the `convert_selection` failed.
+        if event.property == NONE {
+            return Err(Error::ContentNotAvailable);
         }
         if *using_incr {
             log::warn!("Received a SelectionNotify while already expecting INCR segments.");
             return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
-        // Accept any property type. The property type will typically match the format type except
-        // when it is `TARGETS` in which case it is `ATOM`. `ANY` is provided to handle the case
-        // where the clipboard is not convertible to the requested format. In this case
-        // `reply.type_` will have format information, but `bytes` will only be non-empty if `ANY`
-        // is provided.
-        let property_type = AtomEnum::ANY;
-        // request the selection
-        let mut reply = reader
+
+        // `AtomEnum::ANY` matches every property type and deletes the property in one round-trip
+        // (which also signals INCR readiness to the selection owner when `reply.type_ == INCR`).
+        let long_length = (MAX_CLIPBOARD_BYTES / 4 + 1) as u32;
+        let reply = reader
             .conn
             .get_property(
                 true,
                 event.requestor,
                 event.property,
-                property_type,
+                AtomEnum::ANY,
                 0,
-                u32::MAX / 4,
+                long_length,
             )
             .map_err(into_unknown)?
             .reply()
             .map_err(into_unknown)?;
 
-        // we found something
+        if reply.bytes_after > 0 || reply.value.len() > MAX_CLIPBOARD_BYTES {
+            log::warn!(
+                "X11 clipboard payload exceeded {} byte limit",
+                MAX_CLIPBOARD_BYTES
+            );
+            return Err(Error::PayloadTooLarge);
+        }
+
         if reply.type_ == self.atoms.INCR {
-            // Note that we call the get_property again because we are
-            // indicating that we are ready to receive the data by deleting the
-            // property, however deleting only works if the type matches the
-            // property type. But the type didn't match in the previous call.
-            reply = reader
-                .conn
-                .get_property(
-                    true,
-                    event.requestor,
-                    event.property,
-                    self.atoms.INCR,
-                    0,
-                    u32::MAX / 4,
-                )
-                .map_err(into_unknown)?
-                .reply()
-                .map_err(into_unknown)?;
             log::trace!("Receiving INCR segments");
             *using_incr = true;
-            if reply.value_len == 4 {
-                let min_data_len = reply
-                    .value32()
-                    .and_then(|mut vals| vals.next())
-                    .unwrap_or(0);
-                incr_data.reserve(min_data_len as usize);
+            if let Some(min_data_len) = reply.value32().and_then(|mut vals| vals.next()) {
+                let hinted = min_data_len as usize;
+                if hinted > MAX_CLIPBOARD_BYTES {
+                    log::warn!(
+                        "X11 INCR clipboard hint ({hinted} bytes) exceeded {} byte limit",
+                        MAX_CLIPBOARD_BYTES
+                    );
+                    return Err(Error::PayloadTooLarge);
+                }
+                incr_data.reserve(hinted.min(MAX_INCR_INITIAL_RESERVE));
             }
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
@@ -617,54 +721,99 @@ impl Inner {
         }
     }
 
-    /// Returns Ok(true) when the incr_data is ready
+    /// Returns Ok(true) when the incr_data is ready.
     fn handle_read_property_notify(
         &self,
         reader: &XContext,
-        target_format: u32,
         using_incr: bool,
         incr_data: &mut Vec<u8>,
-        timeout_end: &mut Instant,
+        chunk_deadline: &mut Instant,
+        total_deadline: Instant,
         event: PropertyNotifyEvent,
     ) -> Result<bool> {
-        if event.atom != self.atoms.ARBOARD_CLIPBOARD || event.state != Property::NEW_VALUE {
+        if event.window != reader.win_id
+            || event.atom != self.atoms.ARBOARD_CLIPBOARD
+            || event.state != Property::NEW_VALUE
+        {
             return Ok(false);
         }
         if !using_incr {
-            // This must mean the selection owner received our request, and is
-            // now preparing the data
             return Ok(false);
         }
+        let long_length = (MAX_CLIPBOARD_BYTES / 4 + 1) as u32;
         let reply = reader
             .conn
             .get_property(
                 true,
                 event.window,
                 event.atom,
-                if target_format == self.atoms.TARGETS {
-                    self.atoms.ATOM
-                } else {
-                    target_format
-                },
+                AtomEnum::ANY,
                 0,
-                u32::MAX / 4,
+                long_length,
             )
             .map_err(into_unknown)?
             .reply()
             .map_err(into_unknown)?;
 
-        // log::trace!("Received segment. value_len {}", reply.value_len,);
-        if reply.value_len == 0 {
-            // This indicates that all the data has been sent.
+        if reply.value.is_empty() {
+            // Zero-length property marks the end of the INCR transfer.
             return Ok(true);
         }
-        incr_data.extend(reply.value);
+        if reply.bytes_after > 0
+            || incr_data.len().saturating_add(reply.value.len()) > MAX_CLIPBOARD_BYTES
+        {
+            log::warn!(
+                "X11 INCR clipboard transfer exceeded {} byte limit",
+                MAX_CLIPBOARD_BYTES
+            );
+            return Err(Error::PayloadTooLarge);
+        }
+        incr_data.extend_from_slice(&reply.value);
 
-        // Let's reset our timeout, since we received a valid chunk.
-        *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
-
-        // Not yet complete
+        // Re-arm per-chunk deadline, still capped by overall transfer deadline.
+        *chunk_deadline = (Instant::now() + INCR_CHUNK_TIMEOUT).min(total_deadline);
         Ok(false)
+    }
+
+    fn find_selection_data<'a>(
+        &self,
+        data_list: &'a [ClipboardData],
+        target: Atom,
+    ) -> Option<&'a ClipboardData> {
+        if let Some(exact) = data_list.iter().find(|d| d.format == target) {
+            return Some(exact);
+        }
+        if target == self.atoms.UTF8_MIME_0 || target == self.atoms.UTF8_MIME_1 {
+            return data_list
+                .iter()
+                .find(|d| d.format == self.atoms.UTF8_STRING);
+        }
+        None
+    }
+
+    fn spawn_incr_send(&self, event: SelectionRequestEvent, bytes: Vec<u8>) -> bool {
+        let prev = self.active_incr_sends.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_INCR_SENDS {
+            self.active_incr_sends.fetch_sub(1, Ordering::AcqRel);
+            log::warn!("Dropping X11 INCR clipboard send: too many concurrent transfers");
+            return false;
+        }
+        let display = self.display.clone();
+        let incr_atom = self.atoms.INCR;
+        let active = Arc::clone(&self.active_incr_sends);
+        let spawned = std::thread::Builder::new()
+            .name("Clipboard INCR send".to_owned())
+            .spawn(move || {
+                let _guard = gpui_util::defer(move || {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+                let _ = run_x11_incr_send(&display, incr_atom, event, &bytes);
+            });
+        if spawned.is_err() {
+            self.active_incr_sends.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
@@ -678,12 +827,18 @@ impl Inner {
             }
         };
 
+        let dst_property = if event.property == NONE {
+            event.target
+        } else {
+            event.property
+        };
+
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
             log::trace!(
                 "Handling TARGETS, dst property is {}",
-                self.atom_name(event.property)
+                self.atom_name(dst_property)
             );
             let mut targets = Vec::with_capacity(10);
             targets.push(self.atoms.TARGETS);
@@ -705,8 +860,7 @@ impl Inner {
                 .change_property32(
                     PropMode::REPLACE,
                     event.requestor,
-                    event.property,
-                    // TODO: change to `AtomEnum::ATOM`
+                    dst_property,
                     self.atoms.ATOM,
                     &targets,
                 )
@@ -714,36 +868,45 @@ impl Inner {
             self.server.conn.flush().map_err(into_unknown)?;
             success = true;
         } else {
-            log::trace!("Handling request for (probably) the clipboard contents.");
-            let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+            log::trace!("Handling request for clipboard contents.");
+            let data_guard = self.selection_of(selection).data.read();
+            if let Some(data_list) = &*data_guard {
+                match self.find_selection_data(data_list, event.target) {
+                    Some(data) if data.bytes.len() > X11_INCR_CHUNK_BYTES => {
+                        let bytes = data.bytes.clone();
+                        drop(data_guard);
+                        let mut incr_event = event;
+                        incr_event.property = dst_property;
+                        if self.spawn_incr_send(incr_event, bytes) {
+                            // The INCR worker sends SelectionNotify after installing the INCR property.
+                            return Ok(());
+                        }
+                        success = false;
+                    }
                     Some(data) => {
                         self.server
                             .conn
                             .change_property8(
                                 PropMode::REPLACE,
                                 event.requestor,
-                                event.property,
+                                dst_property,
                                 event.target,
                                 &data.bytes,
                             )
                             .map_err(into_unknown)?;
                         self.server.conn.flush().map_err(into_unknown)?;
-                        true
+                        success = true;
                     }
-                    None => false,
-                };
+                    None => success = false,
+                }
             } else {
-                // This must mean that we lost ownership of the data
-                // since the other side requested the selection.
-                // Let's respond with the property set to none.
+                // We lost ownership of the data since the other side requested it.
                 success = false;
             }
         }
         // on failure we notify the requester of it
         let property = if success {
-            event.property
+            dst_property
         } else {
             AtomEnum::NONE.into()
         };
@@ -771,13 +934,11 @@ impl Inner {
 
     fn ask_clipboard_manager_to_request_our_data(&self) -> Result<()> {
         if self.server.win_id == 0 {
-            // This shouldn't really ever happen but let's just check.
             log::error!("The server's window id was 0. This is unexpected");
             return Ok(());
         }
 
         if !self.is_owner(ClipboardKind::Clipboard)? {
-            // We are not owning the clipboard, nothing to do.
             return Ok(());
         }
         if self
@@ -786,13 +947,9 @@ impl Inner {
             .read()
             .is_none()
         {
-            // If we don't have any data, there's nothing to do.
             return Ok(());
         }
 
-        // It's important that we lock the state before sending the request
-        // because we don't want the request server thread to lock the state
-        // after the request but before we can lock it here.
         let mut handover_state = self.handover_state.lock();
 
         log::trace!("Sending the data to the clipboard manager");
@@ -811,8 +968,6 @@ impl Inner {
         *handover_state = ManagerHandoverState::InProgress;
         let max_handover_duration = Duration::from_millis(100);
 
-        // Note that we are using a parking_lot condvar here, which doesn't wake up
-        // spuriously
         let result = self
             .handover_cv
             .wait_for(&mut handover_state, max_handover_duration);
@@ -831,6 +986,166 @@ impl Inner {
             "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
         ))
     }
+
+    fn image_format_atom(&self, format: ImageFormat) -> Atom {
+        match format {
+            ImageFormat::Png => self.atoms.PNG__MIME,
+            ImageFormat::Jpeg => self.atoms.JPEG_MIME,
+            ImageFormat::Webp => self.atoms.WEBP_MIME,
+            ImageFormat::Gif => self.atoms.GIF__MIME,
+            ImageFormat::Svg => self.atoms.SVG__MIME,
+            ImageFormat::Bmp => self.atoms.BMP__MIME,
+            ImageFormat::Tiff => self.atoms.TIFF_MIME,
+            ImageFormat::Ico => self.atoms.ICO__MIME,
+            ImageFormat::Pnm => self.atoms.PNM__MIME,
+        }
+    }
+
+    fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let reader = XContext::new(&self.display)?;
+        if let Some(own_item) = self.own_item_if_owner(&reader.conn, selection)? {
+            return Ok(own_item);
+        }
+
+        let image_entries = ImageFormat::iter()
+            .map(|format| (self.image_format_atom(format), format))
+            .collect::<Vec<_>>();
+
+        let text_format_atoms: &[Atom] = &[
+            self.atoms.UTF8_STRING,
+            self.atoms.UTF8_MIME_0,
+            self.atoms.UTF8_MIME_1,
+            self.atoms.STRING,
+            self.atoms.TEXT,
+            self.atoms.TEXT_MIME_UNKNOWN,
+        ];
+
+        // image formats first, as they are more specific, and read will return the first
+        // format that the contents can be converted to
+        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
+        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
+        format_atoms.extend_from_slice(text_format_atoms);
+
+        let result = self.read_with_context(&reader, &format_atoms, selection)?;
+
+        log::trace!(
+            "read clipboard as format {:?}",
+            self.atom_name(result.format)
+        );
+
+        for (format_atom, image_format) in image_entries {
+            if result.format == format_atom {
+                let bytes = result.bytes;
+                let id = hash(&bytes);
+                return Ok(ClipboardItem::new_image(&Image {
+                    id,
+                    format: image_format,
+                    bytes,
+                }));
+            }
+        }
+
+        let text = if result.format == self.atoms.STRING {
+            // ISO Latin-1
+            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
+            result.bytes.into_iter().map(|c| c as char).collect()
+        } else {
+            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
+        };
+        Ok(ClipboardItem::new_string(text))
+    }
+}
+
+fn run_x11_incr_send(
+    display: &str,
+    incr_atom: Atom,
+    event: SelectionRequestEvent,
+    bytes: &[u8],
+) -> Result<()> {
+    let (conn, _): (RustConnection, _) =
+        RustConnection::connect(Some(display)).map_err(into_unknown)?;
+    conn.change_window_attributes(
+        event.requestor,
+        &ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+    )
+    .map_err(into_unknown)?;
+
+    let size_hint = bytes.len().min(u32::MAX as usize) as u32;
+    conn.change_property32(
+        PropMode::REPLACE,
+        event.requestor,
+        event.property,
+        incr_atom,
+        &[size_hint],
+    )
+    .map_err(into_unknown)?;
+    conn.send_event(
+        false,
+        event.requestor,
+        EventMask::NO_EVENT,
+        SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: event.sequence,
+            time: event.time,
+            requestor: event.requestor,
+            selection: event.selection,
+            target: event.target,
+            property: event.property,
+        },
+    )
+    .map_err(into_unknown)?;
+    conn.flush().map_err(into_unknown)?;
+
+    let started = Instant::now();
+    let total_deadline = started + X11_INCR_WRITE_TOTAL_TIMEOUT;
+    let mut offset = 0usize;
+    let mut finished = false;
+
+    while !finished {
+        let chunk_deadline = (Instant::now() + X11_INCR_WRITE_CHUNK_TIMEOUT).min(total_deadline);
+        let Some(ev) = wait_for_x11_event(&conn, chunk_deadline)? else {
+            log::debug!("X11 INCR clipboard send timed out waiting for requestor");
+            return Ok(());
+        };
+        match ev {
+            Event::DestroyNotify(ev) if ev.window == event.requestor => {
+                return Ok(());
+            }
+            Event::PropertyNotify(ev)
+                if ev.window == event.requestor
+                    && ev.atom == event.property
+                    && ev.state == Property::DELETE =>
+            {
+                if offset < bytes.len() {
+                    let end = (offset + X11_INCR_CHUNK_BYTES).min(bytes.len());
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        event.property,
+                        event.target,
+                        &bytes[offset..end],
+                    )
+                    .map_err(into_unknown)?;
+                    conn.flush().map_err(into_unknown)?;
+                    offset = end;
+                } else {
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        event.property,
+                        event.target,
+                        &[],
+                    )
+                    .map_err(into_unknown)?;
+                    conn.flush().map_err(into_unknown)?;
+                    finished = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -838,7 +1153,6 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
         log::trace!("Finishing clipboard manager handover.");
         *handover_state = ManagerHandoverState::Finished;
 
-        // Not sure if unlocking the mutex is necessary here but better safe than sorry.
         drop(handover_state);
 
         clip.handover_cv.notify_all();
@@ -855,27 +1169,19 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
     loop {
         match context.server.conn.wait_for_event().map_err(into_unknown)? {
-            Event::DestroyNotify(_) => {
-                // This window is being destroyed.
+            Event::DestroyNotify(event) if event.window == context.server.win_id => {
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
             }
             Event::SelectionClear(event) => {
-                // TODO: check if this works
-                // Someone else has new content in the clipboard, so it is
-                // notifying us that we should delete our data now.
                 log::trace!("Somebody else owns the clipboard now");
 
                 if let Some(selection) = context.kind_of(event.selection) {
                     let selection = context.selection_of(selection);
                     let mut data_guard = selection.data.write();
                     *data_guard = None;
+                    *selection.item.write() = None;
 
-                    // It is important that this mutex is locked at the time of calling
-                    // `notify_all` to prevent notifications getting lost in case the sleeping
-                    // thread has unlocked its `data_guard` and is just about to sleep.
-                    // It is also important that the RwLock is kept write-locked for the same
-                    // reason.
                     let _guard = selection.mutex.lock();
                     selection.data_changed.notify_all();
                 }
@@ -886,21 +1192,17 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     context.atom_name(event.selection),
                     context.atom_name(event.target),
                 );
-                // Someone is requesting the clipboard content from us.
-                context
-                    .handle_selection_request(event)
-                    .map_err(into_unknown)?;
+                // Never kill the clipboard server thread if a single requestor vanished or errored.
+                if let Err(err) = context.handle_selection_request(event) {
+                    log::debug!("X11 clipboard SelectionRequest failed: {err}");
+                    continue;
+                }
 
-                // if we are in the progress of saving to the clipboard manager
-                // make sure we save that we have finished writing
                 let handover_state = context.handover_state.lock();
                 if *handover_state == ManagerHandoverState::InProgress {
-                    // Only set written, when the actual contents were written,
-                    // not just a response to what TARGETS we have.
                     if event.target != context.atoms.TARGETS {
                         log::trace!("The contents were written to the clipboard manager.");
                         written = true;
-                        // if we have written and notified, make sure to notify that we are done
                         if notified {
                             handover_finished(&context, handover_state);
                         }
@@ -908,10 +1210,6 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 }
             }
             Event::SelectionNotify(event) => {
-                // We've requested the clipboard content and this is the answer.
-                // Considering that this thread is not responsible for reading
-                // clipboard contents, this must come from the clipboard manager
-                // signaling that the data was handed over successfully.
                 if event.selection != context.atoms.CLIPBOARD_MANAGER {
                     log::error!(
                         "Received a `SelectionNotify` from a selection other than the CLIPBOARD_MANAGER. This is unexpected in this thread."
@@ -920,30 +1218,30 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 }
                 let handover_state = context.handover_state.lock();
                 if *handover_state == ManagerHandoverState::InProgress {
-                    // Note that some clipboard managers send a selection notify
-                    // before even sending a request for the actual contents.
-                    // (That's why we use the "notified" & "written" flags)
                     log::trace!(
                         "The clipboard manager indicated that it's done requesting the contents from us."
                     );
                     notified = true;
-
-                    // One would think that we could also finish if the property
-                    // here is set 0, because that indicates failure. However
-                    // this is not the case; for example on KDE plasma 5.18, we
-                    // immediately get a SelectionNotify with property set to 0,
-                    // but following that, we also get a valid SelectionRequest
-                    // from the clipboard manager.
                     if written {
                         handover_finished(&context, handover_state);
                     }
                 }
             }
-            _event => {
-                // May be useful for debugging but nothing else really.
-                //log::trace!("Received unwanted event: {:?}", event);
-            }
+            _event => {}
         }
+    }
+}
+
+/// Thread-safe handle for reading X11 selections off the UI thread without
+/// participating in [`Clipboard`]'s shutdown reference count.
+#[derive(Clone)]
+pub(crate) struct ClipboardReader {
+    inner: Arc<Inner>,
+}
+
+impl ClipboardReader {
+    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        self.inner.get_any(selection)
     }
 }
 
@@ -955,12 +1253,12 @@ impl Clipboard {
     /// Returns the process's clipboard, connecting it to `display` if it doesn't exist yet.
     pub(crate) fn new(display: &str) -> Result<Self> {
         let mut global_cb = CLIPBOARD.lock();
-        if let Some(global_cb) = &*global_cb {
+        if let Some(global_cb) = &mut *global_cb {
+            global_cb.live_handles += 1;
             return Ok(Self {
                 inner: Arc::clone(&global_cb.inner),
             });
         }
-        // At this point we know that the clipboard does not exist.
         let ctx = Arc::new(Inner::new(display)?);
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())
@@ -975,22 +1273,15 @@ impl Clipboard {
             .unwrap();
         *global_cb = Some(GlobalClipboard {
             inner: Arc::clone(&ctx),
+            live_handles: 1,
             server_handle: join_handle,
         });
         Ok(Self { inner: ctx })
     }
 
-    fn image_format_atom(&self, format: ImageFormat) -> Atom {
-        match format {
-            ImageFormat::Png => self.inner.atoms.PNG__MIME,
-            ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
-            ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
-            ImageFormat::Gif => self.inner.atoms.GIF__MIME,
-            ImageFormat::Svg => self.inner.atoms.SVG__MIME,
-            ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
-            ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
-            ImageFormat::Ico => self.inner.atoms.ICO__MIME,
-            ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
+    pub(crate) fn reader(&self) -> ClipboardReader {
+        ClipboardReader {
+            inner: Arc::clone(&self.inner),
         }
     }
 
@@ -1006,7 +1297,7 @@ impl Clipboard {
         let mut data: Vec<ClipboardData> = Vec::new();
         for entry in item.entries() {
             if let ClipboardEntry::Image(image) = entry {
-                let format = self.image_format_atom(image.format);
+                let format = self.inner.image_format_atom(image.format);
                 if !data.iter().any(|existing| existing.format == format) {
                     data.push(ClipboardData {
                         bytes: image.bytes.clone(),
@@ -1022,80 +1313,25 @@ impl Clipboard {
                 format: self.inner.atoms.UTF8_STRING,
             });
         }
-        self.inner.write(data, selection, wait)
+        self.inner.write(data, item.clone(), selection, wait)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
-
-        // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
-        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
-
-        let result = self.inner.read(&format_atoms, selection)?;
-
-        log::trace!(
-            "read clipboard as format {:?}",
-            self.inner.atom_name(result.format)
-        );
-
-        for (format_atom, image_format) in image_entries {
-            if result.format == format_atom {
-                let bytes = result.bytes;
-                let id = hash(&bytes);
-                return Ok(ClipboardItem::new_image(&Image {
-                    id,
-                    format: image_format,
-                    bytes,
-                }));
-            }
-        }
-
-        let text = if result.format == self.inner.atoms.STRING {
-            // ISO Latin-1
-            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
-        } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
-        Ok(ClipboardItem::new_string(text))
-    }
-
-    pub fn is_owner(&self, selection: ClipboardKind) -> bool {
-        self.inner.is_owner(selection).unwrap_or(false)
+        self.inner.get_any(selection)
     }
 }
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        // There are always at least 3 owners:
-        // the global, the server thread, and one `Clipboard::inner`
-        const MIN_OWNERS: usize = 3;
-
-        // We start with locking the global guard to prevent race
-        // conditions below.
         let mut global_cb = CLIPBOARD.lock();
-        if Arc::strong_count(&self.inner) == MIN_OWNERS {
-            // If the are the only owners of the clipboard are ourselves and
-            // the global object, then we should destroy the global object,
-            // and send the data to the clipboard manager.
-            //
-            // The handover waits for the clipboard manager, so it runs on its own thread rather
-            // than blocking this one, which can be the UI thread switching display modes. A
-            // clipboard created meanwhile is independent of this one.
+        let should_shut_down = match global_cb.as_mut() {
+            Some(cb) if Arc::ptr_eq(&cb.inner, &self.inner) => {
+                cb.live_handles = cb.live_handles.saturating_sub(1);
+                cb.live_handles == 0
+            }
+            _ => false,
+        };
+        if should_shut_down {
             let Some(global_cb) = global_cb.take() else {
                 return;
             };
@@ -1147,7 +1383,6 @@ fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
         return;
     }
     if let Err(e) = global_cb.server_handle.join() {
-        // Let's try extracting the error message
         let message;
         if let Some(msg) = e.downcast_ref::<&'static str>() {
             message = Some((*msg).to_string());
@@ -1205,7 +1440,6 @@ pub(crate) enum WaitConfig {
     Until(Instant),
 
     /// Waits forever until a new event is reached.
-    #[allow(unused)]
     #[allow(
         unused,
         reason = "Right now we don't wait for clipboard contents to sync on app close, but we may in the future"
@@ -1220,40 +1454,39 @@ pub(crate) enum WaitConfig {
 #[non_exhaustive]
 pub enum Error {
     /// The clipboard contents were not available in the requested format.
-    /// This could either be due to the clipboard being empty or the clipboard contents having
-    /// an incompatible format to the requested one (eg when calling `get_image` on text)
     ContentNotAvailable,
 
-    /// The native clipboard is not accessible due to being held by an other party.
-    ///
-    /// This "other party" could be a different process or it could be within
-    /// the same program. So for example you may get this error when trying
-    /// to interact with the clipboard from multiple threads at once.
-    ///
-    /// Note that it's OK to have multiple `Clipboard` instances. The underlying
-    /// implementation will make sure that the native clipboard is only
-    /// opened for transferring data and then closed as soon as possible.
+    /// The clipboard owner did not reply before the timeout expired.
+    TimedOut,
+
+    /// The clipboard payload exceeded the safety size cap.
+    PayloadTooLarge,
+
+    /// The clipboard owner closed before finishing the transfer.
+    OwnerClosed,
+
+    /// The native clipboard is not accessible due to being held by another party.
     ClipboardOccupied,
 
-    /// The image or the text that was about the be transferred to/from the clipboard could not be
+    /// The image or the text that was about to be transferred to/from the clipboard could not be
     /// converted to the appropriate format.
     ConversionFailure,
 
     /// Any error that doesn't fit the other error types.
-    ///
-    /// The `description` field is only meant to help the developer and should not be relied on as a
-    /// means to identify an error case during runtime.
     Unknown { description: String },
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-			Error::ContentNotAvailable => f.write_str("The clipboard contents were not available in the requested format or the clipboard is empty."),
-			Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by an other party."),
-			Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
-			Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
-		}
+            Error::ContentNotAvailable => f.write_str("The clipboard contents were not available in the requested format or the clipboard is empty."),
+            Error::TimedOut => f.write_str("Timed out waiting for the clipboard owner to reply."),
+            Error::PayloadTooLarge => f.write_str("The clipboard contents exceeded the maximum supported size."),
+            Error::OwnerClosed => f.write_str("The clipboard owner closed before finishing the transfer."),
+            Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by an other party."),
+            Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
+            Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
+        }
     }
 }
 
@@ -1263,16 +1496,19 @@ impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use Error::*;
         macro_rules! kind_to_str {
-			($( $e: pat ),*) => {
-				match self {
-					$(
-						$e => stringify!($e),
-					)*
-				}
-			}
-		}
+            ($( $e: pat ),*) => {
+                match self {
+                    $(
+                        $e => stringify!($e),
+                    )*
+                }
+            }
+        }
         let name = kind_to_str!(
             ContentNotAvailable,
+            TimedOut,
+            PayloadTooLarge,
+            OwnerClosed,
             ClipboardOccupied,
             ConversionFailure,
             Unknown { .. }
