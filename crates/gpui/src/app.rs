@@ -3112,8 +3112,10 @@ impl App {
         window: &mut Window,
     ) -> bool {
         if let Some(ref mut drag) = self.active_drag {
-            drag.cursor_style = Some(cursor_style);
-            window.refresh();
+            if drag.cursor_style != Some(cursor_style) {
+                drag.cursor_style = Some(cursor_style);
+                window.refresh();
+            }
             true
         } else {
             false

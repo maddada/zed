@@ -34,8 +34,39 @@ use std::{any::TypeId, cell::RefCell, mem, ops::Range, rc::Rc};
 #[inline(always)]
 pub(crate) fn begin_frame(window: &mut Window, cx: &App) {
     window.fast_layout.phase_times.begin();
+    window.retained_state.frame_drag = FrameDrag::now(cx);
     crate::fast::a11y::new_frame(window);
     window.mark_changed_retained_views_dirty(cx);
+}
+
+/// What the views of a frame are painted by of the drag they are drawn
+/// during: which drag it is, and the cursor it shows. Where the pointer is
+/// reaches them through the hovers they read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameDrag {
+    view: EntityId,
+    cursor_style: Option<crate::CursorStyle>,
+}
+
+impl FrameDrag {
+    fn now(cx: &App) -> Option<Self> {
+        cx.active_drag.as_ref().map(|drag| FrameDrag {
+            view: drag.view.entity_id(),
+            cursor_style: drag.cursor_style,
+        })
+    }
+}
+
+/// Forwarded to by `Window::dispatch_mouse_event` once the pointer moved
+/// during a drag: draws the window again with the dragged view at the
+/// pointer. While the drag is the one the last frame was drawn during, only
+/// that view moved, and the rest is drawn again from that frame.
+pub(crate) fn redraw_for_drag(window: &mut Window, cx: &App) {
+    if window.drag_changed(cx) {
+        window.refresh();
+    } else if window.invalidator.not_drawing() {
+        window.invalidator.set_dirty(true);
+    }
 }
 
 /// Prepares `window` for an element drawn outside of its frames, as
@@ -288,6 +319,10 @@ pub(crate) struct RetainedState {
     /// The focus of the input handler last given to the platform window, if
     /// one was. See [`note_restored_input_handler`].
     pub(crate) installed_input_focus: Option<Option<crate::FocusId>>,
+    /// The drag the frame being drawn, or else the last one, is drawn during.
+    pub(crate) frame_drag: Option<FrameDrag>,
+    /// The drag the last frame was drawn during. See [`Window::drag_changed`].
+    pub(crate) drawn_drag: Option<FrameDrag>,
     /// Inside a view painted wider than the window shows it (`painted_group::pictured`), the
     /// part that does show, which its hitboxes are clipped to.
     pub(crate) visible: Option<Bounds<Pixels>>,
@@ -335,6 +370,8 @@ impl RetainedState {
             rendering_since: FxHashMap::default(),
             render_writes: FxHashMap::default(),
             installed_input_focus: None,
+            frame_drag: None,
+            drawn_drag: None,
             visible: None,
         }
     }
@@ -635,6 +672,15 @@ impl Window {
         self.retained_state.view_retention
     }
 
+    /// Whether the last frame was drawn during another drag than there is now,
+    /// or during none, or the other way round: what is painted depends on the
+    /// drag (hover styles rest, what takes a drop shows it), so nothing of
+    /// that frame is drawn again. The drag's own view is always built again:
+    /// the drag is taken out of the app while it is laid out.
+    pub(crate) fn drag_changed(&self, cx: &App) -> bool {
+        FrameDrag::now(cx) != self.retained_state.drawn_drag
+    }
+
     /// The record `id` left last frame, if nothing about this frame rules out
     /// drawing it again: it did not read anything that changed, is not
     /// hovered differently and was not marked by an interaction.
@@ -656,7 +702,7 @@ impl Window {
 
     fn reusable_record(&self, id: &GlobalElementId, cx: &App, cached: bool) -> Option<usize> {
         if self.refreshing
-            || cx.has_active_drag()
+            || self.drag_changed(cx)
             || crate::fast::a11y::stale(&self.a11y)
             || self.is_inspector_picking(cx)
             || self.retained_state.dirty_subtrees.contains(id)
@@ -1426,6 +1472,7 @@ pub(crate) fn finish_retained_frame(window: &mut Window) {
     window.retained_state.hover_reads.get_mut().clear();
     window.retained_state.rendering_since.clear();
     window.retained_state.render_writes.clear();
+    window.retained_state.drawn_drag = window.retained_state.frame_drag;
     window.next_frame.retained.finish_frame();
     crate::fast::layers::paint::finish_frame(window);
     crate::fast::layers::finish_frame(window);
