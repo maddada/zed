@@ -100,6 +100,8 @@ pub(crate) struct GammaParams {
 #[repr(C)]
 pub(crate) struct PathSprite {
     pub(crate) bounds: Bounds<ScaledPixels>,
+    /// See [`crate::fast::small_paths::source`]; empty for a path in the frame-sized texture.
+    pub(crate) source: Bounds<ScaledPixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -1660,7 +1662,7 @@ impl WgpuRendererCore {
 
     /// Path rendering goes through an intermediate texture that must match the frame
     /// target's dimensions, so the textures are keyed by size and rebuilt on mismatch.
-    fn ensure_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+    pub(crate) fn ensure_intermediate_textures(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if self
@@ -1715,7 +1717,6 @@ impl WgpuRendererCore {
 
         self.frame_size = [size.width.0 as u32, size.height.0 as u32];
         self.atlas.before_frame();
-        self.ensure_intermediate_textures(size);
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -1753,6 +1754,7 @@ impl WgpuRendererCore {
         {
             return Ok(submission);
         }
+        crate::fast::frame::FrameHost::reserve_path_targets(self);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -2110,6 +2112,7 @@ impl WgpuRendererCore {
                 .iter()
                 .map(|p| PathSprite {
                     bounds: p.clipped_bounds(),
+                    source: Bounds::default(),
                 })
                 .collect()
         } else {
@@ -2117,7 +2120,10 @@ impl WgpuRendererCore {
             for path in paths.iter().skip(1) {
                 bounds = bounds.union(&path.clipped_bounds());
             }
-            vec![PathSprite { bounds }]
+            vec![PathSprite {
+                bounds,
+                source: Bounds::default(),
+            }]
         };
 
         let Some(path_intermediate_view) = self.resources().path_intermediate_view.clone() else {
@@ -3140,7 +3146,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 26 * 4);
-        assert_eq!(std::mem::size_of::<PathSprite>(), 4 * 4);
+        assert_eq!(std::mem::size_of::<PathSprite>(), 8 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);

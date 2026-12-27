@@ -1215,6 +1215,9 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
 
 struct PathSprite {
     bounds: Bounds,
+    // The part of the texture to show, from 0 to 1; empty for the part under `bounds` of a texture as
+    // large as the target.
+    source: Bounds,
 }
 
 
@@ -1231,7 +1234,10 @@ fn vs_path(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let device_position = to_device_position(unit_vertex, sprite.bounds);
     // For screen-space intermediate texture, convert screen position to texture coordinates
     let screen_position = sprite.bounds.origin + unit_vertex * sprite.bounds.size;
-    let texture_coords = screen_position / globals.viewport_size;
+    var texture_coords = screen_position / globals.viewport_size;
+    if (sprite.source.size.x > 0.0) {
+        texture_coords = sprite.source.origin + unit_vertex * sprite.source.size;
+    }
 
     var out = PathVarying();
     out.position = device_position;
