@@ -600,7 +600,7 @@ impl WgpuRenderer {
             width: clamped_width.max(1),
             height: clamped_height.max(1),
             present_mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: gpui::measure::trying("TRY_LATENCY").unwrap_or(2.0) as u32,
             alpha_mode,
             view_formats: vec![],
         };

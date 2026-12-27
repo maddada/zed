@@ -2140,8 +2140,16 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
+                                let began = std::time::Instant::now();
                                 let arena_clear_needed = window.draw(cx);
+                                let pointer = window.mouse_position;
+                                crate::measure::drawn(
+                                    window.handle.window_id().as_u64(),
+                                    began,
+                                    (pointer.x.as_f32(), pointer.y.as_f32()),
+                                );
                                 window.present();
+                                crate::measure::handed();
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {

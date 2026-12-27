@@ -145,6 +145,14 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
+        if let Ok(own) = device.cast::<IDXGIDevice1>() {
+            let before = unsafe { own.GetMaximumFrameLatency() }.unwrap_or(0);
+            if let Some(latency) = gpui::measure::trying("TRY_LATENCY") {
+                let _ = unsafe { own.SetMaximumFrameLatency(latency as u32) };
+            }
+            let now = unsafe { own.GetMaximumFrameLatency() }.unwrap_or(0);
+            gpui::measure::say(format!("frame latency {before}, now {now}"));
+        }
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -265,6 +273,7 @@ impl DirectXRenderer {
         };
         #[cfg(test)]
         crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
+        measured_present(&self.resources.as_ref().expect("resources missing").swap_chain);
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -1347,6 +1356,45 @@ impl Drop for DirectXRenderer {
 }
 
 #[inline]
+/// Measuring only: DXGI says of the pictures handed over when each came on screen, a while later.
+fn measured_present(swap_chain: &IDXGISwapChain1) {
+    use std::collections::VecDeque;
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    static WAITING: std::sync::Mutex<VecDeque<(u32, usize)>> = std::sync::Mutex::new(VecDeque::new());
+    let Some(picture) = gpui::measure::current() else {
+        return;
+    };
+    let mut waiting = WAITING.lock().unwrap();
+    if picture == 0 {
+        waiting.clear();
+    }
+    unsafe {
+        if let Ok(count) = swap_chain.GetLastPresentCount() {
+            waiting.push_back((count, picture));
+        }
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        match swap_chain.GetFrameStatistics(&mut stats) {
+            Ok(()) => {
+                let (mut now, mut second) = (0i64, 1i64);
+                let instant = std::time::Instant::now();
+                let _ = QueryPerformanceCounter(&mut now);
+                let _ = QueryPerformanceFrequency(&mut second);
+                let ago = (now - stats.SyncQPCTime).max(0) as f64 / second as f64;
+                while let Some((count, picture)) = waiting.front().copied() {
+                    if count > stats.PresentCount {
+                        break;
+                    }
+                    waiting.pop_front();
+                    if count == stats.PresentCount {
+                        gpui::measure::shown(picture, instant - std::time::Duration::from_secs_f64(ago));
+                    }
+                }
+            }
+            Err(error) => gpui::measure::say(format!("no frame statistics: {error}")),
+        }
+    }
+}
+
 fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }

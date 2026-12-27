@@ -74,6 +74,15 @@ impl MetalFrameSource {
         }
         let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
         let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
+        let usual = link.preferredFrameLatency();
+        if let Some(latency) = gpui::measure::trying("TRY_LATENCY") {
+            link.setPreferredFrameLatency(latency);
+        }
+        gpui::measure::say(format!(
+            "display link latency {usual}, now {}, drawables {}",
+            link.preferredFrameLatency(),
+            layer.maximumDrawableCount()
+        ));
         link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         // The default range follows the display and system power policy:
         // https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframeraterange

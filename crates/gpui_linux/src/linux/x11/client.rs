@@ -2653,6 +2653,10 @@ impl X11ClientState {
                         return calloop::timer::TimeoutAction::Drop;
                     };
                     let xcb_connection = {
+                        if gpui::measure::trying("TRY_EVENTS_FIRST").is_some() {
+                            let connection = client.0.borrow().xcb_connection.clone();
+                            client.process_x11_events(&connection).log_err();
+                        }
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
                         if let Some(window) = state.windows.get_mut(&x_window) {

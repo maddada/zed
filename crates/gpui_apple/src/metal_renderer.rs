@@ -278,7 +278,7 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(gpui::measure::trying("TRY_DRAWABLES").unwrap_or(3.0) as usize);
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.
@@ -766,6 +766,20 @@ impl MetalRenderer {
             }
         };
 
+        if let Some(picture) = gpui::measure::current() {
+            use objc2_metal::MTLDrawable as _;
+            let block = RcBlock::new(
+                move |shown: ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
+                    let (now, host) = (std::time::Instant::now(), objc2_quartz_core::CACurrentMediaTime());
+                    let at = unsafe { shown.as_ref() }.presentedTime();
+                    if at > 0.0 {
+                        let ago = std::time::Duration::from_secs_f64((host - at).max(0.0));
+                        gpui::measure::shown(picture, now - ago);
+                    }
+                },
+            );
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
+        }
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
