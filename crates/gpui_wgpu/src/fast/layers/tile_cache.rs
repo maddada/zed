@@ -344,6 +344,12 @@ impl TileCache {
         }
     }
 
+    /// Makes the globals and path textures of a square of `size` that is no tile.
+    pub(crate) fn prepare_square(&mut self, target: &FrameTarget, size: u32) {
+        self.ensure_globals(target, size);
+        self.ensure_paths(target, size);
+    }
+
     pub(crate) fn globals(&self, tile_size: u32) -> Option<&TileGlobals> {
         self.globals.get(&tile_size)
     }
