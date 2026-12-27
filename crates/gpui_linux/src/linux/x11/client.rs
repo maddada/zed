@@ -179,8 +179,9 @@ struct PointerDeviceState {
     fingers_scrolled: Option<Instant>,
 }
 
-/// The pointer moving this long after the last of a two-finger scroll says its end got lost: the
-/// two never happen at once.
+/// Nothing for this long after the last of a two-finger scroll ends it: the end got lost, or it was
+/// a wheel with fine steps, which looks the same behind XWayland and never says that it stopped.
+/// Fingers that only rested start a new scroll when they go on.
 const FINGERS_LOST: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
@@ -1685,6 +1686,9 @@ impl X11Client {
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     let scroll = get_scroll_delta_and_update_state(pointer, &event);
                     let touch_phase = finger_scroll_phase(pointer, scroll);
+                    if touch_phase == TouchPhase::Started {
+                        state.end_finger_scroll_when_quiet(event.sourceid, event.event, position);
+                    }
                     drop(state);
                     if let Some((scroll_delta, precise)) = scroll {
                         window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
@@ -2583,6 +2587,56 @@ impl X11ClientState {
                 last_checked: Instant::now(),
             });
         }
+    }
+
+    fn end_finger_scroll_when_quiet(
+        &self,
+        device: xinput::DeviceId,
+        x_window: xproto::Window,
+        position: Point<Pixels>,
+    ) {
+        let this = self.this.clone();
+        self.loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(FINGERS_LOST),
+                move |_, (), _| {
+                    let Some(client) = this.get_client() else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    // While a frame took long, the fingers' next events may have been waiting.
+                    let xcb_connection = client.0.borrow().xcb_connection.clone();
+                    client.process_x11_events(&xcb_connection).log_err();
+
+                    let mut state = client.0.borrow_mut();
+                    let modifiers = state.modifiers;
+                    let Some(pointer) = state.pointer_device_states.get_mut(&device) else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    let Some(last) = pointer.fingers_scrolled else {
+                        return calloop::timer::TimeoutAction::Drop;
+                    };
+                    if last.elapsed() < FINGERS_LOST {
+                        return calloop::timer::TimeoutAction::ToInstant(last + FINGERS_LOST);
+                    }
+                    pointer.fingers_scrolled = None;
+                    drop(state);
+                    if let Some(window) = client
+                        .get_window(x_window)
+                        .or_else(|| crate::fast::composition::x11::pointer_window(x_window))
+                    {
+                        window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
+                            position,
+                            Point::default(),
+                            modifiers,
+                            true,
+                            TouchPhase::Ended,
+                        )));
+                    }
+                    calloop::timer::TimeoutAction::Drop
+                },
+            )
+            .map_err(|err| anyhow!("Failed to initialize finger scroll timer: {err:?}"))
+            .log_err();
     }
 
     #[must_use]
