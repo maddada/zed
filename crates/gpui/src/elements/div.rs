@@ -690,6 +690,8 @@ impl Interactivity {
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
     ///
+    /// Called more than once on an element, every callback runs, in the order they were added.
+    ///
     /// By default, keyboard input suppresses hover until the next mouse move, mouse down, or touch. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to
     /// continue hit-testing hover after keyboard input.
@@ -700,11 +702,18 @@ impl Interactivity {
     where
         Self: Sized,
     {
-        debug_assert!(
-            self.hover_listener.is_none(),
-            "calling on_hover more than once on the same element is not supported"
-        );
-        self.hover_listener = crate::fast::interactivity::rare(Box::new(listener));
+        // Ghostex: upstream keeps one listener, stopping a debug build at the second and dropping
+        // the first in a release build. A shared helper (a managed tooltip) and its caller both
+        // set one, so they run in the order they were added.
+        let Some(earlier) = self.hover_listener.take() else {
+            self.hover_listener = crate::fast::interactivity::rare(Box::new(listener));
+            return;
+        };
+        self.hover_listener =
+            crate::fast::interactivity::rare(Box::new(move |hovered, window, cx| {
+                earlier(hovered, window, cx);
+                listener(hovered, window, cx);
+            }));
     }
 
     /// Sets how [`Self::on_hover`] responds to key presses while the mouse is stationary.
@@ -1706,6 +1715,8 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Bind the given callback on the hover start and end events of this element. Note that the boolean
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
+    ///
+    /// Called more than once on an element, every callback runs, in the order they were added.
     ///
     /// By default, keyboard input suppresses hover until the next mouse move, mouse down, or touch. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to

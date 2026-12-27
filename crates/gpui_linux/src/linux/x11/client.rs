@@ -865,7 +865,11 @@ impl X11Client {
                                     events.push(last_keymap_change_event);
                                 }
 
-                                last_key_release = Some(event);
+                                // Two keys let go in one read (Ctrl+C): the earlier release is no
+                                // key repeat, and without it that key stays down.
+                                if let Some(earlier_release) = last_key_release.replace(event) {
+                                    events.push(earlier_release);
+                                }
                             }
                             Event::KeyPress(key_press) => {
                                 if let Some(last_keymap_change_event) =
