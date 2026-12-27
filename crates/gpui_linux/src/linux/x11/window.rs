@@ -2444,17 +2444,27 @@ impl PlatformWindow for X11Window {
 
     #[cfg(target_os = "linux")]
     fn set_x11_frame(&mut self, frame: Bounds<Pixels>) -> bool {
-        let scale = self.0.state.borrow().scale_factor;
-        let origin = frame.to_device_pixels(scale).origin;
+        let (scale, fixed_size) = {
+            let state = self.0.state.borrow();
+            (state.scale_factor, state.fixed_size)
+        };
+        let Bounds { origin, size } = frame.to_device_pixels(scale);
         self.0.set_app_frame_origin(origin.x.0, origin.y.0);
-        self.resize(frame.size);
+        self.0.set_app_frame_size(size.width.0, size.height.0);
+        if fixed_size {
+            // Its size hints have to allow the new size first.
+            self.resize(frame.size);
+        }
+        // One request: a size and then a place showed the new size at the old place for a moment.
         let moved = check_reply(
             || "X11 window placement failed",
             self.0.xcb.configure_window(
                 self.0.x_window,
                 &xproto::ConfigureWindowAux::new()
                     .x(origin.x.0)
-                    .y(origin.y.0),
+                    .y(origin.y.0)
+                    .width(size.width.0.max(1) as u32)
+                    .height(size.height.0.max(1) as u32),
             ),
         )
         .log_err()
