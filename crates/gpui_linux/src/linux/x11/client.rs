@@ -1609,6 +1609,7 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
+                crate::fast::event_age::event_came(event.time);
                 let window = self
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
@@ -1716,6 +1717,7 @@ impl X11Client {
                 state.restore_cursor_after_hide();
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
+                crate::fast::event_age::event_came(event.time);
                 let mut state = self.0.borrow_mut();
 
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
