@@ -42,6 +42,7 @@ use crate::fast::bind_groups::BindGroupCache;
 use crate::fast::globals::UploadedGlobals;
 use crate::fast::layers::{TileCache, composite, raster};
 use crate::fast::pass_state::PassState;
+use crate::fast::small_paths::{self, SmallPaths};
 use crate::wgpu_renderer::{
     InstanceData, PathRasterizationVertex, PathSprite, QuadPipelineKind, WgpuBindGroupLayouts,
     WgpuPipelines, WgpuRendererCore, classify_quad,
@@ -63,6 +64,9 @@ pub(crate) struct FrameState {
     pub(crate) bind_groups: BindGroupCache,
     pub(crate) globals: UploadedGlobals,
     pub(crate) layers: TileCache,
+    /// Holds the globals and textures of the small paths, apart from those of
+    /// tiles of the same size.
+    small_path_targets: TileCache,
     pub(crate) clip_sets: crate::fast::rounded_clip::ClipSetCache,
     vertices: Vec<PathRasterizationVertex>,
     sprites: Vec<PathSprite>,
@@ -108,6 +112,9 @@ pub(crate) trait FrameHost {
     fn instance_data_alignment(&self) -> u64;
     /// Makes the instance buffer hold at least `size` bytes.
     fn reserve_instance_data(&mut self, size: u64) -> Result<()>;
+    /// Makes the frame-sized textures of the paths too large to share the small
+    /// one. A host that always has them needs to do nothing.
+    fn reserve_path_targets(&mut self) {}
     fn target(&self) -> Result<FrameTarget<'_>>;
     fn write_instance_texture(&self, _offset: u64, _data: &[u8]) {
         unreachable!("the storage-buffer host does not write an instance texture")
@@ -132,6 +139,14 @@ impl FrameHost for WgpuRendererCore {
             self.grow_instance_data(size)?;
         }
         Ok(())
+    }
+
+    fn reserve_path_targets(&mut self) {
+        let [width, height] = self.frame_size;
+        self.ensure_intermediate_textures(gpui::size(
+            gpui::DevicePixels(width as i32),
+            gpui::DevicePixels(height as i32),
+        ));
     }
 
     fn target(&self) -> Result<FrameTarget<'_>> {
@@ -172,6 +187,9 @@ pub(crate) struct PathBatch {
     /// For the first batch of a group, the vertices of the whole group,
     /// rasterized together before the batch is drawn.
     group: Option<Range<u32>>,
+    /// Whether the batch is in the texture small paths share, and in no group.
+    /// See [`crate::fast::small_paths`].
+    small: bool,
 }
 
 /// Where one scene's primitives landed in the instance buffer.
@@ -211,6 +229,8 @@ struct GroupPlan {
 pub(crate) struct DrawGraph<'a> {
     scenes: &'a [PlannedScene<'a>],
     uploads: &'a [SceneUpload],
+    /// The texture the frame's small paths were rasterized into, if any were.
+    small_paths: Option<&'a wgpu::TextureView>,
 }
 
 fn plan_scene<'a>(
@@ -218,6 +238,7 @@ fn plan_scene<'a>(
     scenes: &mut Vec<PlannedScene<'a>>,
     vertices: &mut Vec<PathRasterizationVertex>,
     sprites: &mut Vec<PathSprite>,
+    small_paths: &mut SmallPaths,
     mut path_batches: Vec<PathBatch>,
 ) -> usize {
     let mut groups = Vec::new();
@@ -226,13 +247,13 @@ fn plan_scene<'a>(
             continue;
         };
         let child = frame.content.scene().expect("rounded clip content");
-        let content = plan_scene(child, scenes, vertices, sprites, Vec::new());
+        let content = plan_scene(child, scenes, vertices, sprites, small_paths, Vec::new());
         groups.push(GroupPlan {
             texture: sprite.tile.texture_id.index,
             content,
         });
     }
-    plan_paths(scene, vertices, sprites, &mut path_batches);
+    plan_paths(scene, vertices, sprites, small_paths, &mut path_batches);
     let index = scenes.len();
     scenes.push(PlannedScene {
         scene,
@@ -324,12 +345,14 @@ fn record_with(
     let mut sprites = std::mem::take(&mut state.sprites);
     let mut scenes = Vec::with_capacity(rasters.len() + 1);
     let mut raster_indices = Vec::with_capacity(rasters.len());
+    let mut small_paths = SmallPaths::default();
     for raster in &rasters {
         raster_indices.push(plan_scene(
             &raster.scene,
             &mut scenes,
             &mut vertices,
             &mut sprites,
+            &mut small_paths,
             Vec::new(),
         ));
     }
@@ -339,8 +362,14 @@ fn record_with(
         &mut scenes,
         &mut vertices,
         &mut sprites,
+        &mut small_paths,
         path_batches,
     );
+    let small_paths = small_paths.finish(&mut vertices);
+    let large_paths = scenes
+        .iter()
+        .flat_map(|scene| &scene.path_batches)
+        .any(|batch| !batch.small);
 
     let result = upload(host, &state.bind_groups, &scenes, &vertices, &sprites)
         .with_context(|| {
@@ -357,10 +386,18 @@ fn record_with(
             )
         })
         .and_then(|(uploads, paths)| {
+            if large_paths {
+                host.reserve_path_targets();
+            }
             let target = host.target()?;
             state.layers.prepare(&target, &scene.layers, &planned);
+            if !small_paths.is_empty() {
+                state
+                    .small_path_targets
+                    .prepare_square(&target, small_paths::SIDE);
+            }
             Ok(record(
-                &target, state, scene, frame_view, clear, backdrop, &rasters, &raster_indices, &scenes, &uploads, &paths,
+                &target, state, scene, frame_view, clear, backdrop, &rasters, &raster_indices, &scenes, &uploads, &paths, small_paths,
             ))
         });
     if result.is_err() {
@@ -388,6 +425,7 @@ fn plan_paths(
     scene: &Scene,
     vertices: &mut Vec<PathRasterizationVertex>,
     sprites: &mut Vec<PathSprite>,
+    small_paths: &mut SmallPaths,
     path_batches: &mut Vec<PathBatch>,
 ) {
     if scene.paths.is_empty() {
@@ -405,31 +443,59 @@ fn plan_paths(
 
         let first_vertex = vertices.len() as u32;
         let mut union = first_path.clipped_bounds();
+        for path in &paths[1..] {
+            union = union.union(&path.clipped_bounds());
+        }
+        let shift = small_paths.place(&union);
         for path in paths {
             let bounds = path.clipped_bounds();
-            union = union.union(&bounds);
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
+            let path_vertices = path.vertices.iter().map(|v| PathRasterizationVertex {
                 xy_position: v.xy_position,
                 st_position: v.st_position,
                 color: path.color,
                 bounds,
-            }));
+            });
+            match shift {
+                Some(shift) => path_vertices.for_each(|mut vertex| {
+                    vertex.xy_position += shift;
+                    vertex.bounds.origin += shift;
+                    small_paths.push(vertex);
+                }),
+                None => vertices.extend(path_vertices),
+            }
         }
 
         let first_sprite = sprites.len() as u32;
+        let sprite = |bounds: Bounds<ScaledPixels>| PathSprite {
+            source: shift
+                .map(|shift| small_paths::source(&bounds, shift))
+                .unwrap_or_default(),
+            bounds,
+        };
         if paths.last().map(|p| &p.order) == Some(&first_path.order) {
-            sprites.extend(paths.iter().map(|p| PathSprite {
-                bounds: p.clipped_bounds(),
-            }));
+            sprites.extend(paths.iter().map(|p| sprite(p.clipped_bounds())));
         } else {
-            sprites.push(PathSprite { bounds: union });
+            sprites.push(sprite(union));
+        }
+        if shift.is_some() {
+            path_batches.push(PathBatch {
+                vertices: 0..0,
+                sprites: first_sprite..sprites.len() as u32,
+                bounds: union,
+                group: None,
+                small: true,
+            });
+            continue;
         }
 
         let near = union.dilate(ScaledPixels(PATH_BATCH_MARGIN));
-        let group = &path_batches[group_start..];
-        if group.is_empty()
-            || group.len() >= MAX_GROUP_PATH_BATCHES
-            || group.iter().any(|batch| near.intersects(&batch.bounds))
+        let mut group = path_batches[group_start..]
+            .iter()
+            .filter(|batch| !batch.small)
+            .peekable();
+        if group.peek().is_none()
+            || group.clone().count() >= MAX_GROUP_PATH_BATCHES
+            || group.any(|batch| near.intersects(&batch.bounds))
         {
             close_group(&mut path_batches[group_start..]);
             group_start = path_batches.len();
@@ -439,16 +505,20 @@ fn plan_paths(
             sprites: first_sprite..sprites.len() as u32,
             bounds: union,
             group: None,
+            small: false,
         });
     }
     close_group(&mut path_batches[group_start..]);
 }
 
-/// Gives the first batch of `group` the vertices of all of it.
+/// Gives the first batch of `group` the vertices of all of it, but for the
+/// small batches among them.
 fn close_group(group: &mut [PathBatch]) {
-    if let Some(end) = group.last().map(|last| last.vertices.end)
-        && let Some(first) = group.first_mut()
-    {
+    let mut group = group.iter_mut().filter(|batch| !batch.small);
+    if let Some(first) = group.next() {
+        let end = group
+            .last()
+            .map_or(first.vertices.end, |last| last.vertices.end);
         first.group = Some(first.vertices.start..end);
     }
 }
@@ -630,13 +700,30 @@ fn record(
     scenes: &[PlannedScene],
     uploads: &[SceneUpload],
     paths: &PathUpload,
+    small_paths: Range<u32>,
 ) -> wgpu::SubmissionIndex {
-    let graph = DrawGraph { scenes, uploads };
     let mut encoder = target
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("main_encoder"),
         });
+    let small_targets = &state.small_path_targets;
+    let small_targets = small_targets
+        .globals(small_paths::SIDE)
+        .zip(small_targets.paths(small_paths::SIDE))
+        .filter(|(globals, textures)| {
+            let targets = PathTargets {
+                globals: &globals.path_globals,
+                intermediate: Some(&textures.intermediate),
+                msaa: textures.msaa.as_ref(),
+            };
+            rasterize_group(target, &mut encoder, targets, paths, Some(small_paths))
+        });
+    let graph = DrawGraph {
+        scenes,
+        uploads,
+        small_paths: small_targets.map(|(_, textures)| &textures.intermediate),
+    };
     // Scenes are planned and uploaded tiles first, the frame's own last.
     for (index, tile) in rasters.iter().enumerate() {
         let scene_index = raster_indices[index];
@@ -851,7 +938,20 @@ pub(crate) fn draw_scene(
         .map(|data| &data.0)
         .unwrap_or(&target.bind_group_layouts.fast_rounded_clip.unmasked);
     let clip_alignment = clip_data.as_ref().map_or(0, |data| data.1);
-    let first_path = steps.iter().find(|step| step.path.is_some());
+    let mut clear = draw.clear;
+    if clear.is_some()
+        && let Some(step) = steps.first_mut()
+        && step.clip.is_none()
+        && let PrimitiveBatch::Quads(range) = &mut step.batch
+        && let Some(quad) = step.scene.quads[range.clone()].first()
+        && let Some(color) = covering_color(quad, draw.view.texture().size())
+    {
+        clear = Some(crate::fast::layers::raster::clear_color(color.into()));
+        range.start += 1;
+    }
+    let first_path = steps
+        .iter()
+        .find(|step| step.path.is_some_and(|path| !path.small));
     let mut rasterized_group = first_path.and_then(|step| {
         rasterize_group(
             target,
@@ -862,7 +962,7 @@ pub(crate) fn draw_scene(
         )
         .then_some(step.path_key())
     });
-    let mut pass = begin_main_pass(encoder, draw.view, draw.label, draw.clear);
+    let mut pass = begin_main_pass(encoder, draw.view, draw.label, clear);
     let mut bound = PassState::default();
     for step in steps {
         let path_key = step.path_key();
@@ -900,6 +1000,13 @@ pub(crate) fn draw_scene(
                 let Some(batch) = step.path else {
                     continue;
                 };
+                if batch.small {
+                    if let Some(view) = draw.graph.small_paths {
+                        let texture = texture_bind_group("small_paths_bind_group", view);
+                        draw_path_sprites(&mut pass, &mut bound, pipelines, draw, &texture, batch);
+                    }
+                    continue;
+                }
                 if rasterized_group != Some(path_key.clone()) {
                     drop(pass);
                     rasterized_group = rasterize_group(
@@ -920,15 +1027,7 @@ pub(crate) fn draw_scene(
                 let Some(intermediate) = &intermediate else {
                     continue;
                 };
-                bound.set_pipeline(&mut pass, &pipelines.paths);
-                bound.set_bind_group(&mut pass, 0, draw.globals);
-                bound.set_bind_group(&mut pass, 1, &draw.paths.sprites.group);
-                bound.set_bind_group(&mut pass, 2, intermediate);
-                pass.draw(
-                    0..4,
-                    (draw.paths.sprites.first + batch.sprites.start)
-                        ..(draw.paths.sprites.first + batch.sprites.end),
-                );
+                draw_path_sprites(&mut pass, &mut bound, pipelines, draw, intermediate, batch);
             }
             PrimitiveBatch::Underlines(range) => draw_batch(
                 &mut pass,
@@ -1016,6 +1115,24 @@ pub(crate) fn draw_scene(
         }
     }
     drop(pass);
+}
+
+/// The color of `quad` if it hides all of a target of `size`: the target can then
+/// be cleared to it, which costs the graphics card nothing, in place of
+/// writing every one of its pixels twice.
+fn covering_color(quad: &gpui::Quad, size: wgpu::Extent3d) -> Option<gpui::Hsla> {
+    let color = quad.background.as_solid()?;
+    let covers = |bounds: &Bounds<ScaledPixels>| {
+        bounds.origin.x.0 <= 0.0
+            && bounds.origin.y.0 <= 0.0
+            && bounds.origin.x.0 + bounds.size.width.0 >= size.width as f32
+            && bounds.origin.y.0 + bounds.size.height.0 >= size.height as f32
+    };
+    (color.a == 1.0
+        && classify_quad(quad) == QuadPipelineKind::Plain
+        && covers(&quad.bounds)
+        && covers(&quad.content_mask.bounds))
+    .then_some(color)
 }
 
 /// The bind group of an atlas texture, or `None` once the atlas has released
@@ -1126,6 +1243,27 @@ fn draw_batch(
     pass.draw(
         0..4,
         (instances.first + range.start as u32)..(instances.first + range.end as u32),
+    );
+}
+
+/// Lays the paths of `batch` over the frame from `texture`, which they were
+/// rasterized into.
+fn draw_path_sprites(
+    pass: &mut wgpu::RenderPass<'_>,
+    state: &mut PassState,
+    pipelines: &WgpuPipelines,
+    draw: &SceneDraw,
+    texture: &wgpu::BindGroup,
+    batch: &PathBatch,
+) {
+    let sprites = &draw.paths.sprites;
+    state.set_pipeline(pass, &pipelines.paths);
+    state.set_bind_group(pass, 0, draw.globals);
+    state.set_bind_group(pass, 1, &sprites.group);
+    state.set_bind_group(pass, 2, texture);
+    pass.draw(
+        0..4,
+        (sprites.first + batch.sprites.start)..(sprites.first + batch.sprites.end),
     );
 }
 

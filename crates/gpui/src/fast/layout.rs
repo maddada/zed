@@ -256,10 +256,20 @@ struct RetainedNode {
 /// cache and those above it — exactly as it is. Recording stops, and the log
 /// can no longer vouch for anything, once it has more entries than a node
 /// measured under steady constraints ever needs.
+///
+/// A log that vouched for its node on an earlier frame and then gains an entry
+/// stops vouching too: the node was laid out in another place than before, as
+/// on every frame a panel beside it slides, and the entries it had are then
+/// mostly constraints nothing asks for anymore. Kept, they would all be measured
+/// again on every later frame, for a node that is never dirtied is never rid of
+/// them. Dirtying it once starts a log of what is asked now.
 #[derive(Default)]
 pub(crate) struct MeasureLog {
     entries: RefCell<SmallVec<[MeasureLogEntry; 4]>>,
     overflowed: Cell<bool>,
+    /// Whether the log was carried over from the frame it was begun on.
+    carried: Cell<bool>,
+    outgrown: Cell<bool>,
 }
 
 /// One measurement in a [`MeasureLog`]: the known dimensions and available
@@ -292,8 +302,19 @@ impl MeasureLog {
             self.overflowed.set(true);
             entries.clear();
             return;
+        } else if self.carried.get() {
+            self.outgrown.set(true);
         }
         entries.push((known, available, size));
+    }
+
+    /// Begins the log again, for a node that is dirtied: nothing is cached for
+    /// it anymore.
+    fn restart(&self) {
+        self.entries.borrow_mut().clear();
+        self.overflowed.set(false);
+        self.carried.set(false);
+        self.outgrown.set(false);
     }
 
     /// Whether `measure` gives every recorded size under the constraints it
@@ -312,21 +333,21 @@ impl MeasureLog {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if self.overflowed.get() {
+        if !self.vouches() {
             return false;
         }
         let entries = self.entries.borrow();
-        !entries.is_empty()
-            && entries.iter().all(|(known, available, size)| {
-                stats.measure_calls += 1;
-                measure(*known, *available, window, cx) == *size
-            })
+        entries.iter().all(|(known, available, size)| {
+            stats.measure_calls += 1;
+            measure(*known, *available, window, cx) == *size
+        })
     }
 
     /// Whether the log holds every size Taffy took from its node since the
-    /// node was last dirtied: it has some, and did not give up recording.
+    /// node was last dirtied, and is worth measuring again under: it has some,
+    /// and neither gave up recording nor outgrew the frame it was begun on.
     fn vouches(&self) -> bool {
-        !self.overflowed.get() && !self.entries.borrow().is_empty()
+        !self.overflowed.get() && !self.outgrown.get() && !self.entries.borrow().is_empty()
     }
 
     /// `measure`, boxed for a node, recording what it measures into `log`.
@@ -801,6 +822,9 @@ impl TaffyLayoutEngine {
                 && let Claim::Reused(key, id) = self.claim(key)
                 && let Some(context) = self.taffy.get_node_context_mut(id.into())
             {
+                if let Some(log) = &log {
+                    log.carried.set(true);
+                }
                 if adopted == Adopted::Node {
                     return id;
                 }
@@ -1161,7 +1185,10 @@ fn request_measured_node(
             .expect(EXPECT_MESSAGE);
     }
     match vouching {
-        Some(log) => engine.retention.pending_replays.push((id, log)),
+        Some(log) => {
+            log.carried.set(true);
+            engine.retention.pending_replays.push((id, log));
+        }
         None => engine.taffy.mark_dirty(id.into()).expect(EXPECT_MESSAGE),
     }
     let node = engine
@@ -1217,6 +1244,7 @@ pub(crate) fn replay_pending_measures(
                     .note((*id).into(), *known, *available);
             }
         } else {
+            log.restart();
             engine.retention.layout_changes += 1;
             engine.taffy.mark_dirty((*id).into()).expect(EXPECT_MESSAGE);
         }
