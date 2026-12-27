@@ -192,13 +192,15 @@ pub struct MetalRenderer {
     /// For headless rendering, tracks whether output should be opaque
     pub(crate) opaque: bool,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pub(crate) paths_rasterization_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub(crate) paths_rasterization_pipeline_state:
+        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     path_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub(crate) polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub(crate) polychrome_sprites_pipeline_state:
+        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Single-plane BGRA surfaces (`kCVPixelFormatType_32BGRA`), drawn without a copy.
     surfaces_bgra_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -676,7 +678,10 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
+    pub(crate) fn update_path_intermediate_textures(
+        &mut self,
+        size: Size<DevicePixels>,
+    ) -> Result<()> {
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
@@ -767,11 +772,15 @@ impl MetalRenderer {
         };
 
         if let Some(picture) = gpui::measure::current() {
-            use objc2_metal::MTLDrawable as _;
+            #[link(name = "QuartzCore", kind = "framework")]
+            unsafe extern "C" {
+                fn CACurrentMediaTime() -> f64;
+            }
             let block = RcBlock::new(
                 move |shown: ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
-                    let (now, host) = (std::time::Instant::now(), objc2_quartz_core::CACurrentMediaTime());
-                    let at = unsafe { shown.as_ref() }.presentedTime();
+                    let (now, host) = (std::time::Instant::now(), unsafe { CACurrentMediaTime() });
+                    let shown = unsafe { shown.as_ref() };
+                    let at: f64 = unsafe { objc2::msg_send![shown, presentedTime] };
                     if at > 0.0 {
                         let ago = std::time::Duration::from_secs_f64((host - at).max(0.0));
                         gpui::measure::shown(picture, now - ago);
@@ -2511,7 +2520,10 @@ pub(crate) struct InstanceBindings {
     pub(crate) surfaces: InstanceBinding,
 }
 
-pub(crate) fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+pub(crate) fn write_instances(
+    scene: &Scene,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
         shadows: writer.write(&scene.shadows)?,
