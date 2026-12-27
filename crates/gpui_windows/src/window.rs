@@ -705,7 +705,7 @@ impl WindowsWindow {
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
-            if !params.focus {
+            if !params.focus || std::env::var_os("GHOSTEX_TEST_GUARD").is_some() {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
             unsafe { SetWindowPlacement(hwnd, &placement)? };
@@ -964,6 +964,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn activate(&self) {
+        // A measuring copy of Ghostex (GHOSTEX_TEST_GUARD) sends no key and takes no focus.
+        if std::env::var_os("GHOSTEX_TEST_GUARD").is_some() {
+            unsafe { ShowWindowAsync(self.0.hwnd, SW_SHOWNOACTIVATE).ok().log_err() };
+            return;
+        }
         let hwnd = self.0.hwnd;
         let this = self.0.clone();
         self.0
