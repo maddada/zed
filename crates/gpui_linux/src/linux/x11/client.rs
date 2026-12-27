@@ -3264,7 +3264,10 @@ fn current_pointer_device_states(
                             horizontal: horizontal.unwrap_or_else(Default::default),
                             vertical: vertical.unwrap_or_else(Default::default),
                             is_touchpad: touchpads.contains(&info.deviceid),
-                            is_xwayland_pointer: info.name.starts_with(b"xwayland-pointer"),
+                            // Scrolls come from the relative one where the compositor has relative
+                            // motion, which is nearly every one.
+                            is_xwayland_pointer: info.name.starts_with(b"xwayland-pointer")
+                                || info.name.starts_with(b"xwayland-relative-pointer"),
                             recent_fractional_scroll: old_state
                                 .and_then(|state| state.recent_fractional_scroll),
                             fingers_scrolled: old_state.and_then(|state| state.fingers_scrolled),
