@@ -9,7 +9,7 @@ use gpui::{
 use super::WaylandConnection;
 #[cfg(feature = "x11")]
 use super::X11Connection;
-use super::{HeadlessConnection, LinuxKeyboardLayout};
+use super::{HeadlessConnection, LinuxKeyboardLayout, keyboard::LinuxKeyboardMapper};
 
 /// Returns the display servers `environment` names among the windowed modes in `modes`,
 /// in preference order: Wayland, then X11.
@@ -120,6 +120,14 @@ impl DisplayConnection {
             self,
             connection => connection.keyboard_layout(),
             headless => Box::new(LinuxKeyboardLayout::new("unknown".into()))
+        )
+    }
+
+    pub(crate) fn keyboard_mapper(&self) -> LinuxKeyboardMapper {
+        dispatch!(
+            self,
+            connection => connection.keyboard_mapper(),
+            headless => LinuxKeyboardMapper::default()
         )
     }
 

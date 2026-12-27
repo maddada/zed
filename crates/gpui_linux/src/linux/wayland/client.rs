@@ -88,7 +88,7 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, keyboard::LinuxKeyboardMapper, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
@@ -406,6 +406,10 @@ pub(crate) struct WaylandClientState {
     vertical_modifier: f32,
     horizontal_modifier: f32,
     scroll_event_received: bool,
+    /// Two fingers scroll on a touchpad, from their first movement until they lift.
+    fingers_scroll: bool,
+    /// The compositor said in this frame that they lifted.
+    fingers_lifted: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1205,6 +1209,8 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
+            fingers_scroll: false,
+            fingers_lifted: false,
             axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
@@ -1329,6 +1335,12 @@ impl WaylandConnection {
 impl WaylandConnection {
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
+    }
+
+    pub(crate) fn keyboard_mapper(&self) -> LinuxKeyboardMapper {
+        let state = self.0.borrow();
+        let keymap = state.keymap_state.as_ref();
+        keymap.map(LinuxKeyboardMapper::new).unwrap_or_default()
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -2575,7 +2587,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.fingers_lifted = false;
+                let fingers_scrolled = std::mem::take(&mut state.fingers_scroll);
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                    let lifted = fingers_scrolled.then(|| {
+                        PlatformInput::Scroll(fingers_lifted_event(
+                            state.mouse_location.unwrap(),
+                            state.modifiers,
+                        ))
+                    });
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
                         pressed_button: state.button_pressed,
@@ -2587,6 +2607,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    if let Some(lifted) = lifted {
+                        focused_window.handle_input(lifted);
+                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
                 }
@@ -2783,6 +2806,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
+            wl_pointer::Event::AxisStop { .. } => {
+                state.fingers_lifted = state.fingers_scroll;
+            }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
@@ -2839,17 +2865,39 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Frame => {
+                let fingers_lifted = std::mem::take(&mut state.fingers_lifted);
+                // A frame that also moves only ended one of the two axes.
+                if fingers_lifted && !state.scroll_event_received {
+                    state.fingers_scroll = false;
+                    if let Some(window) = state.mouse_focused_window.clone()
+                        && let Some(position) = state.mouse_location
+                    {
+                        let modifiers = state.modifiers;
+                        drop(state);
+                        window.handle_input(PlatformInput::Scroll(fingers_lifted_event(
+                            position, modifiers,
+                        )));
+                    }
+                    return;
+                }
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
                     if let Some(continuous) = continuous {
+                        let touch_phase = if state.axis_source != AxisSource::Finger
+                            || std::mem::replace(&mut state.fingers_scroll, true)
+                        {
+                            TouchPhase::Moved
+                        } else {
+                            TouchPhase::Started
+                        };
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::Scroll(ScrollEvent {
                                 position: state.mouse_location.unwrap(),
                                 delta: ScrollDelta::Pixels(continuous),
                                 modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
+                                touch_phase,
                                 source: ScrollSource::Pointer,
                             });
                             drop(state);
@@ -2872,6 +2920,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             _ => {}
         }
+    }
+}
+
+/// The end of a two-finger scroll, which moves nothing by itself.
+fn fingers_lifted_event(position: Point<Pixels>, modifiers: Modifiers) -> ScrollEvent {
+    ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+        modifiers,
+        touch_phase: TouchPhase::Ended,
+        source: ScrollSource::Pointer,
     }
 }
 
