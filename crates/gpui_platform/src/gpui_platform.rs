@@ -21,6 +21,14 @@ pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
 
+/// How old the X11 pointer event being handled is; see [`gpui_linux::current_event_age`].
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos"),
+    feature = "x11"
+))]
+pub use gpui_linux::current_event_age;
+
 /// Moves the running X11 client to a new UI scale; see [`gpui_linux::set_x11_scale_factor`].
 #[cfg(all(
     any(target_os = "linux", target_os = "freebsd"),
