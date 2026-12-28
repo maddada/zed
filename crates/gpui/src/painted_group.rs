@@ -28,12 +28,14 @@ pub(crate) mod states;
 pub use live::*;
 
 use crate::{
-    App, Bounds, ContentMask, Corners, Pixels, Point, ScaledPixels, Scene, Size, Window,
+    App, AtlasTextureId, Bounds, ContentMask, Corners, Pixels, PlatformAtlas, Point, ScaledPixels,
+    Scene, Size, TileId, Window,
     fast::retained::PaintStatus,
+    scene::{PaintOperation, Primitive},
 };
 #[cfg(target_os = "macos")]
 use crate::{PaintEffect, ShaderEffect};
-use std::{mem, rc::Rc, sync::Arc};
+use std::{cell::Cell, mem, rc::Rc, sync::Arc};
 
 /// A picture of something painted. Cheap to clone.
 ///
@@ -50,6 +52,11 @@ pub struct PaintedGroup {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     content: Size<ScaledPixels>,
     scene: Arc<Scene>,
+    atlas: Arc<dyn PlatformAtlas>,
+    /// The images in the scene, which are the only tiles that are freed one by one.
+    images: Arc<[(AtlasTextureId, TileId)]>,
+    /// `PlatformAtlas::times_freed` when the images were last seen to be there.
+    atlas_freed: Cell<u64>,
     _states: Option<Rc<states::HeldStates>>,
 }
 
@@ -57,6 +64,25 @@ impl PaintedGroup {
     /// The size it was recorded at, to the device pixel.
     pub fn size(&self) -> Size<Pixels> {
         self.size
+    }
+
+    /// Whether it still shows what was painted into it. If not, record it again or draw its content
+    /// live: do not paint it.
+    ///
+    /// Without a texture of its own a group reads its images and glyphs from the window's atlas in
+    /// every frame. Once one of its images is dropped, or the graphics device is lost, something
+    /// else can stand in their place. With the Metal renderer it has a texture, and this is always
+    /// true.
+    pub fn is_whole(&self) -> bool {
+        let (before, now) = (self.atlas_freed.get(), self.atlas.times_freed());
+        if before == now {
+            return true;
+        }
+        let whole = !self.atlas.freed_since(before, &self.images);
+        if whole {
+            self.atlas_freed.set(now);
+        }
+        whole
     }
 }
 
@@ -143,7 +169,7 @@ impl Window {
             scene = scene::moved_scene(&scene, 0..scene.len(), Point::default());
         }
         let bounds = Bounds::new(Point::default(), size);
-        self.painted_group(id, bounds, scene, None)
+        self.painted_group(id, bounds, scene, self.next_frame.atlas_freed, None)
     }
 
     /// The group `id` of what `scene` draws, which would be at `bounds` drawn live.
@@ -152,11 +178,22 @@ impl Window {
         id: u64,
         bounds: Bounds<Pixels>,
         scene: Scene,
+        atlas_freed: u64,
         states: Option<Rc<states::HeldStates>>,
     ) -> PaintedGroup {
         // The sides it had live, which its place rounds.
         let content = self.snap_bounds(bounds).size;
         let content = content.map(|side| side.min(ScaledPixels(MAX_SIDE)));
+        let images = scene
+            .paint_operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => {
+                    Some((sprite.tile.texture_id, sprite.tile.tile_id))
+                }
+                _ => None,
+            })
+            .collect();
         #[allow(clippy::arc_with_non_send_sync)]
         let scene = Arc::new(scene);
         PaintedGroup {
@@ -164,6 +201,9 @@ impl Window {
             size: content.map(|side| Pixels(side.0 / self.scale_factor())),
             content,
             scene,
+            atlas: self.sprite_atlas.clone(),
+            images,
+            atlas_freed: Cell::new(atlas_freed),
             _states: states,
         }
     }
