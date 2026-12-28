@@ -31,10 +31,19 @@ use std::{any::TypeId, cell::RefCell, mem, ops::Range, rc::Rc};
 
 /// Starts drawing a window's roots: its phase timing, and the views marked
 /// dirty for what they read. See [`Window::mark_changed_retained_views_dirty`].
+///
+/// Once fonts were added or substituted, nothing is drawn again from the last
+/// frame, as after [`Window::refresh`]: text may measure and look differently,
+/// and the line layout cache has dropped the lines that frame was laid out
+/// with, so a copy of it would come out without them.
 #[inline(always)]
 pub(crate) fn begin_frame(window: &mut Window, cx: &App) {
     window.fast_layout.phase_times.begin();
     window.retained_state.frame_drag = FrameDrag::now(cx);
+    if window.fonts_changed() {
+        window.retained_state.frame_fonts = window.text_system.font_generation();
+        window.refreshing = true;
+    }
     crate::fast::a11y::new_frame(window);
     window.mark_changed_retained_views_dirty(cx);
 }
@@ -323,6 +332,9 @@ pub(crate) struct RetainedState {
     pub(crate) frame_drag: Option<FrameDrag>,
     /// The drag the last frame was drawn during. See [`Window::drag_changed`].
     pub(crate) drawn_drag: Option<FrameDrag>,
+    /// The fonts the frame being drawn, or else the last one, began to be
+    /// drawn with. See [`Window::fonts_changed`].
+    pub(crate) frame_fonts: usize,
     /// Inside a view painted wider than the window shows it (`painted_group::pictured`), the
     /// part that does show, which its hitboxes are clipped to.
     pub(crate) visible: Option<Bounds<Pixels>>,
@@ -372,6 +384,7 @@ impl RetainedState {
             installed_input_focus: None,
             frame_drag: None,
             drawn_drag: None,
+            frame_fonts: cx.text_system().font_generation(),
             visible: None,
         }
     }
@@ -681,6 +694,14 @@ impl Window {
         FrameDrag::now(cx) != self.retained_state.drawn_drag
     }
 
+    /// Whether fonts were added or substituted since the frame being drawn, or
+    /// else the last one, began. While a frame is drawn, a view can still be
+    /// the first to need its fonts and add them: from then on, that frame
+    /// draws nothing again from the last one either.
+    pub(crate) fn fonts_changed(&self) -> bool {
+        self.text_system.font_generation() != self.retained_state.frame_fonts
+    }
+
     /// The record `id` left last frame, if nothing about this frame rules out
     /// drawing it again: it did not read anything that changed, is not
     /// hovered differently and was not marked by an interaction.
@@ -703,6 +724,7 @@ impl Window {
     fn reusable_record(&self, id: &GlobalElementId, cx: &App, cached: bool) -> Option<usize> {
         if self.refreshing
             || self.drag_changed(cx)
+            || self.fonts_changed()
             || crate::fast::a11y::stale(&self.a11y)
             || self.is_inspector_picking(cx)
             || self.retained_state.dirty_subtrees.contains(id)
@@ -732,6 +754,7 @@ impl Window {
     pub(crate) fn retained_context_matches(&self, previous: usize, bounds: Bounds<Pixels>) -> bool {
         let context = &self.rendered_frame.retained.records[previous].context;
         !crate::fast::layers::paint::inside_layer(self)
+            && !self.fonts_changed()
             && context.bounds == bounds
             && context.opacity == self.element_opacity
             && context.content_mask == self.content_mask()
@@ -943,7 +966,12 @@ impl Window {
         self.reuse_paint(source.clone());
         let end = self.paint_index();
         let copied_whole = end == source.end.shifted(&source.start, &start);
-        debug_assert!(copied_whole, "a reused paint range changed length");
+        // Fonts added since the subtree was prepainted dropped the lines its
+        // paint would copy; the next frame draws it anew.
+        debug_assert!(
+            copied_whole || self.fonts_changed(),
+            "a reused paint range changed length"
+        );
         if copied_whole {
             crate::fast::layers::reuse::follow_paint(self, &source, &start);
         }
