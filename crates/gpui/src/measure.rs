@@ -57,6 +57,24 @@ pub fn note() -> String {
     NOTE.lock().unwrap().clone()
 }
 
+static BUILT: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+
+/// A view of this type was rendered.
+pub(crate) fn built(name: &'static str) {
+    if ON.load(Ordering::Acquire) {
+        let mut built = BUILT.lock().unwrap();
+        match built.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, times)) => *times += 1,
+            None => built.push((name, 1)),
+        }
+    }
+}
+
+/// How often each type of view was rendered since this was last asked.
+pub fn views() -> Vec<(&'static str, u32)> {
+    std::mem::take(&mut *BUILT.lock().unwrap())
+}
+
 /// A switch for trying a fix without another build.
 pub fn trying(name: &str) -> Option<f32> {
     std::env::var(name).ok()?.trim().parse().ok()
