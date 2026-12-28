@@ -1883,6 +1883,12 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// Test only: frees these tiles and puts magenta blocks of the same size where there is room.
+    #[doc(hidden)]
+    fn try_swap(&self, _tiles: &[(AtlasTextureId, TileId)]) -> usize {
+        0
+    }
+
     /// How many tiles were freed so far. Another tile can take the place of a freed one, so paint
     /// kept from before may read something else there. See `PaintedGroup::is_whole`.
     fn times_freed(&self) -> u64 {
@@ -1949,6 +1955,23 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn times_freed(&self) -> u64 {
         self.times_freed
+    }
+
+    #[doc(hidden)]
+    pub fn try_swap(&mut self, tiles: &[(AtlasTextureId, TileId)]) -> usize
+    where
+        Backend: AtlasBackend,
+    {
+        let gone: Vec<(AtlasKey, AtlasTile)> = self.tiles_by_key.iter().filter(|(_, t)| tiles.contains(&(t.texture_id, t.tile_id))).map(|(k, t)| (k.clone(), *t)).collect();
+        for (key, _) in &gone {
+            self.remove(key);
+        }
+        for (_, tile) in &gone {
+            let size = tile.bounds.size;
+            let bytes = [255u8, 0, 255, 255].repeat((size.width.0 * size.height.0) as usize);
+            self.backend.insert(tile.texture_id.kind, size, &bytes).ok();
+        }
+        gone.len()
     }
 
     pub fn freed_since(&self, since: u64, tiles: &[(AtlasTextureId, TileId)]) -> bool {

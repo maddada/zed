@@ -123,6 +123,10 @@ impl PlatformAtlas for WgpuAtlas {
         self.0.lock().remove(key);
     }
 
+    fn try_swap(&self, tiles: &[(AtlasTextureId, TileId)]) -> usize {
+        self.0.lock().try_swap(tiles)
+    }
+
     fn times_freed(&self) -> u64 {
         self.0.lock().times_freed()
     }

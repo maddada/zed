@@ -66,6 +66,11 @@ impl PaintedGroup {
         self.size
     }
 
+    #[doc(hidden)]
+    pub fn try_swap(&self) -> usize {
+        self.atlas.try_swap(&self.images)
+    }
+
     /// Whether it still shows what was painted into it. If not, record it again or draw its content
     /// live: do not paint it.
     ///
