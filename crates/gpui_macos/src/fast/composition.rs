@@ -27,6 +27,7 @@ use gpui::{
     Bounds, ComposedScene, CompositionSurfaceId, DevicePixels, PlatformCompositionSurface,
     PlatformCompositionSurfaceContent, PlatformSurfaceAttachment, Point, Size, px,
 };
+use gpui_apple::metal_renderer::DrawOutcome;
 use objc2::{
     class, msg_send,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
@@ -491,30 +492,33 @@ extern "C" fn dealloc_overlay_view(this: &AnyObject, _: Sel) {
 /// `PlatformWindow::draw_composed`: draws each GPUI surface's part of the
 /// scene with that surface's renderer, or the whole scene on the window's
 /// view until the window composes.
-pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
+pub(crate) fn draw_composed(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    scene: ComposedScene<'_>,
+) -> DrawOutcome {
     let mut lock = window_state.lock();
     let state = &mut *lock;
     let Some(base_surface) = state.fast_composition.base_surface else {
-        state.renderer.draw(scene.scene());
-        return;
+        return state.renderer.draw(scene.scene());
     };
+    let mut outcome = DrawOutcome::default();
     for layer in scene.layers() {
         let surface_scene = match scene.layer_scene(layer) {
             Ok(surface_scene) => surface_scene,
             Err(error) => {
                 log::error!("replaying AppKit composition scene: {error:#}");
-                return;
+                return outcome;
             }
         };
         if layer.surface == base_surface {
-            state.renderer.draw(&surface_scene);
+            outcome = outcome.and(state.renderer.draw(&surface_scene));
         } else if let Some(surface) = state.fast_composition.gpui_surfaces.get_mut(&layer.surface) {
             {
                 let mut regions = surface.input_regions.borrow_mut();
                 regions.clear();
                 regions.extend(scene.layer_hitboxes(layer).iter().cloned());
             }
-            surface.renderer.draw(&surface_scene);
+            outcome = outcome.and(surface.renderer.draw(&surface_scene));
         } else {
             log::error!(
                 "missing AppKit GPUI composition surface {:?}",
@@ -522,6 +526,7 @@ pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: Com
             );
         }
     }
+    outcome
 }
 
 /// `PlatformWindow::enable_window_composition`: an AppKit window can always
