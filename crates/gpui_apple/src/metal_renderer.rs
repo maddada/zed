@@ -34,8 +34,14 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{
-    cell::Cell, collections::HashMap, iter, mem, mem::MaybeUninit, ops::Range, ptr, slice,
+    cell::Cell,
+    collections::HashMap,
+    iter, mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 // Exported to metal
@@ -181,6 +187,7 @@ pub struct MetalRenderer {
     is_apple_gpu: bool,
     pub(crate) is_unified_memory: bool,
     presents_with_transaction: bool,
+    drawable_wait: Duration,
     /// For headless rendering, tracks whether output should be opaque
     pub(crate) opaque: bool,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -520,6 +527,7 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            drawable_wait: Duration::ZERO,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -566,6 +574,12 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// How long the last draw waited for the layer to have a drawable free.
+    /// Anything but next to nothing means every drawable was still queued.
+    pub fn drawable_wait(&self) -> Duration {
+        self.drawable_wait
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -687,7 +701,10 @@ impl MetalRenderer {
                 return;
             }
         };
-        let Some(drawable) = layer.nextDrawable() else {
+        let asked = Instant::now();
+        let next = layer.nextDrawable();
+        self.drawable_wait = asked.elapsed();
+        let Some(drawable) = next else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
