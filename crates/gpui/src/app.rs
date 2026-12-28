@@ -922,6 +922,7 @@ pub struct App {
     /// The connected displays, as of the platform's last display change
     /// notification.
     displays: HashMap<DisplayId, DisplayState>,
+    zoom: f32,
     pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
@@ -1072,6 +1073,7 @@ impl App {
                 thermal_state_observers: SingleSubscriberSet::new(),
                 display_observers: SingleSubscriberSet::new(),
                 displays: read_displays(platform.as_ref()),
+                zoom: 1.0,
                 system_sleep_observers: SingleSubscriberSet::new(),
                 system_wake_observers: SingleSubscriberSet::new(),
                 app_lifecycle_observers: SingleSubscriberSet::new(),
@@ -1660,14 +1662,41 @@ impl App {
         self.platform.unhide_other_apps();
     }
 
+    /// How much bigger than the displays' own scale the app draws everything, 1.0 unless set.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws every window `zoom` times as big, as if the displays had that much higher a scale:
+    /// all lengths and positions the app gets and gives, on screen and in a window, are in zoomed
+    /// points. Windows keep their place and size on screen. Only the macOS traffic lights and what
+    /// the app hands the system past GPUI stay in the display's points.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        if zoom <= 0.0 || zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        for window in self.windows() {
+            self.defer(move |cx| {
+                window
+                    .update(cx, |_, window, cx| window.follow_zoom(cx))
+                    .ok();
+            });
+        }
+    }
+
     /// Returns the list of currently active displays.
     pub fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        self.platform.displays()
+        let displays = self.platform.displays().into_iter();
+        displays
+            .map(|display| crate::platform::zoomed_display(display, self.zoom))
+            .collect()
     }
 
     /// Returns the primary display that will be used for new windows.
     pub fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        self.platform.primary_display()
+        let display = self.platform.primary_display()?;
+        Some(crate::platform::zoomed_display(display, self.zoom))
     }
 
     /// Returns whether `screen_capture_sources` may work.
@@ -1877,6 +1906,15 @@ impl App {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
         self.platform.read_from_primary()
+    }
+
+    /// Reads data from the primary selection buffer off the UI thread.
+    /// Only available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn read_from_primary_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.platform.read_from_primary_async()
     }
 
     /// Writes data to the primary selection buffer.
@@ -3103,8 +3141,10 @@ impl App {
         window: &mut Window,
     ) -> bool {
         if let Some(ref mut drag) = self.active_drag {
-            drag.cursor_style = Some(cursor_style);
-            window.refresh();
+            if drag.cursor_style != Some(cursor_style) {
+                drag.cursor_style = Some(cursor_style);
+                window.refresh();
+            }
             true
         } else {
             false

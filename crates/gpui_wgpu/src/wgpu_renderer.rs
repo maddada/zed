@@ -349,7 +349,15 @@ enum RendererState {
 }
 
 #[cfg(not(target_family = "wasm"))]
-use crate::fast::async_present::{AsyncPresenter, PendingPresent, present_after_wait};
+use crate::fast::async_present::{
+    AsyncPresenter, PendingPresent, change_swapchain, present_after_wait,
+};
+
+/// A browser page has one thread, so nothing presents meanwhile.
+#[cfg(target_family = "wasm")]
+fn change_swapchain<T>(change: impl FnOnce() -> T) -> T {
+    change()
+}
 
 pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
@@ -375,6 +383,12 @@ pub struct WgpuRenderer {
     needs_redraw: bool,
     /// See [`Self::set_presents_through_xwayland`].
     presents_through_xwayland: bool,
+}
+
+impl Drop for WgpuRenderer {
+    fn drop(&mut self) {
+        self.destroy();
+    }
 }
 
 impl WgpuRenderer {
@@ -622,7 +636,7 @@ impl WgpuRenderer {
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
-            surface.configure(&context.device, &surface_config);
+            change_swapchain(|| surface.configure(&context.device, &surface_config));
         }
 
         let surface_format = surface_config.format;
@@ -1263,7 +1277,7 @@ impl WgpuRenderer {
         resources.invalidate_intermediate_textures();
 
         if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
+            change_swapchain(|| surface.configure(&core.resources.device, &self.surface_config));
         }
     }
 
@@ -1303,7 +1317,7 @@ impl WgpuRenderer {
         );
 
         if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
+            change_swapchain(|| surface.configure(&core.resources.device, &self.surface_config));
         }
     }
 
@@ -1417,11 +1431,11 @@ impl WgpuRenderer {
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
+                change_swapchain(|| surface.configure(&core.resources.device, &self.surface_config));
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.configure(&core.resources.device, &self.surface_config);
+                change_swapchain(|| surface.configure(&core.resources.device, &self.surface_config));
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -2432,7 +2446,7 @@ impl WgpuRenderer {
         self.wait_pending_present();
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { core, surface } => {
-                drop(surface);
+                change_swapchain(|| drop(surface));
                 RendererState::Unconfigured { core }
             }
             state @ (RendererState::Unconfigured { .. } | RendererState::Released) => state,
@@ -2499,7 +2513,7 @@ impl WgpuRenderer {
                 core,
                 surface: old_surface,
             } => {
-                drop(old_surface);
+                change_swapchain(|| drop(old_surface));
                 core
             }
             RendererState::Unconfigured { core } => core,
@@ -2507,7 +2521,7 @@ impl WgpuRenderer {
                 anyhow::bail!("Cannot replace the surface: GPU resources have been released")
             }
         };
-        surface.configure(&core.resources.device, &self.surface_config);
+        change_swapchain(|| surface.configure(&core.resources.device, &self.surface_config));
         core.resources.invalidate_intermediate_textures();
         self.state = RendererState::Ready { surface, core };
 
@@ -2522,7 +2536,7 @@ impl WgpuRenderer {
         {
             self.async_presenter = None;
         }
-        self.state = RendererState::Released;
+        change_swapchain(|| self.state = RendererState::Released);
     }
 
     /// Returns true if the GPU device was lost and recovery is needed.
@@ -2574,7 +2588,7 @@ impl WgpuRenderer {
             log::warn!("GPU device lost, recreating context...");
 
             // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
-            self.state = RendererState::Released;
+            change_swapchain(|| self.state = RendererState::Released);
             *gpu_context.borrow_mut() = None;
 
             // Wait briefly for the GPU driver to stabilize, then try to
@@ -2603,7 +2617,7 @@ impl WgpuRenderer {
         let ctx_ref = gpu_context.borrow();
         let context = ctx_ref.as_ref().expect("context should exist");
 
-        self.state = RendererState::Released;
+        change_swapchain(|| self.state = RendererState::Released);
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
