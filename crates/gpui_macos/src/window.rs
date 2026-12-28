@@ -760,8 +760,11 @@ pub(crate) struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
+    keystroke_for_do_command: Option<(Keystroke, bool)>,
     do_command_handled: Option<bool>,
+    input_context_acted: bool,
+    defer_direct_insert: bool,
+    deferred_insert_text: Option<String>,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -1272,6 +1275,9 @@ impl MacWindow {
                     previous_modifiers_changed_event: None,
                     keystroke_for_do_command: None,
                     do_command_handled: None,
+                    input_context_acted: false,
+                    defer_direct_insert: false,
+                    deferred_insert_text: None,
                     external_files_dragged: false,
                     first_mouse: false,
                     app_owns_titlebar_drag,
@@ -3250,7 +3256,33 @@ extern "C" fn handle_key_event(
                     .flatten()
                     .is_some();
 
-            // If we're composing, send the key to the input handler first;
+            let prefers_platform_text = with_input_handler(this, |input_handler| {
+                input_handler.query_prefers_platform_text_input()
+            })
+            .unwrap_or(false);
+
+            let is_synthetic_unicode = key_down_event.keystroke.key.is_empty()
+                && key_down_event
+                    .keystroke
+                    .key_char
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty());
+
+            let is_non_shortcut_key = !key_down_event.keystroke.modifiers.control
+                && !key_down_event.keystroke.modifiers.function
+                && !key_down_event.keystroke.modifiers.platform;
+
+            let is_non_shortcut_printable_key = is_non_shortcut_key
+                && key_down_event
+                    .keystroke
+                    .key_char
+                    .as_ref()
+                    .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()));
+
+            let is_ime_source = unsafe { is_ime_input_source_active() };
+
+            // If we're composing, send the key to the input handler first (except Cmd/Fn chords,
+            // which are always application shortcuts);
             // otherwise we only send to the input handler if we don't have a matching binding.
             // The input handler may call `do_command_by_selector` if it doesn't know how to handle
             // a key. If it does so, it will return YES so we won't send the key twice.
@@ -3261,36 +3293,41 @@ extern "C" fn handle_key_event(
             // and keys with platform (Cmd), so that Cmd+key events (e.g. Cmd+`) are not
             // consumed by the IME on non-QWERTY / dead-key layouts.
             // We also send printable keys to the IME first when an IME input source (e.g. Japanese,
-            // Korean, Chinese) is active and the input handler accepts text input. This prevents
-            // multi-stroke keybindings like `jj` from intercepting keys that the IME should compose
-            // (e.g. typing 'ji' should produce 'じ', not 'jい'). If the IME doesn't handle the key,
-            // it calls `doCommandBySelector:` which routes it back to keybinding matching.
+            // Korean, Chinese) is active and the input handler accepts text input, or when the
+            // focused handler explicitly prefers platform text input (e.g. a windowless browser
+            // page whose keystroke interceptor would otherwise bypass dead keys and Press-and-Hold),
+            // or when the event is a synthetic Unicode CGEvent (dictation / text expanders).
             let is_ime_printable_key = !is_composing
-                && key_down_event
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
-                && !key_down_event.keystroke.modifiers.control
-                && !key_down_event.keystroke.modifiers.function
-                && !key_down_event.keystroke.modifiers.platform
-                && unsafe { is_ime_input_source_active() }
+                && is_non_shortcut_printable_key
+                && is_ime_source
                 && with_input_handler(this, |input_handler| {
                     input_handler.query_prefers_ime_for_printable_keys()
                 })
                 .unwrap_or(false);
 
-            if is_composing
+            let composing_key = is_composing
+                && !key_down_event.keystroke.modifiers.platform
+                && !key_down_event.keystroke.modifiers.function;
+
+            if composing_key
+                || is_synthetic_unicode
                 || is_ime_printable_key
-                || (key_down_event.keystroke.key_char.is_none()
-                    && !key_down_event.keystroke.modifiers.control
-                    && !key_down_event.keystroke.modifiers.function
-                    && !key_down_event.keystroke.modifiers.platform)
+                || (prefers_platform_text && is_non_shortcut_key)
+                || (key_down_event.keystroke.key_char.is_none() && is_non_shortcut_key)
             {
+                let can_defer_direct_insert = prefers_platform_text
+                    && !is_composing
+                    && !is_synthetic_unicode
+                    && !is_ime_source
+                    && is_non_shortcut_printable_key;
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    lock.keystroke_for_do_command =
+                        Some((key_down_event.keystroke.clone(), key_down_event.is_held));
                     lock.do_command_handled.take();
+                    lock.input_context_acted = false;
+                    lock.defer_direct_insert = can_defer_direct_insert;
+                    lock.deferred_insert_text.take();
                     drop(lock);
                 }
 
@@ -3302,10 +3339,35 @@ extern "C" fn handle_key_event(
                         msg_send![input_context, handleEvent: native_event]
                     }
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
-                if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
+                let (do_command_handled, input_context_acted, deferred_insert_text) = {
+                    let mut lock = window_state.as_ref().lock();
+                    lock.keystroke_for_do_command.take();
+                    lock.defer_direct_insert = false;
+                    (
+                        lock.do_command_handled.take(),
+                        lock.input_context_acted,
+                        lock.deferred_insert_text.take(),
+                    )
+                };
+                if let Some(handled) = do_command_handled {
                     return handled.to_objc();
-                } else if handled == Bool::YES {
+                }
+                if let Some(inserted_text) = deferred_insert_text {
+                    let mut key_down_event = key_down_event;
+                    key_down_event.keystroke.key_char = Some(inserted_text);
+                    return run_callback(PlatformInput::KeyDown(key_down_event));
+                }
+                if is_synthetic_unicode {
+                    if !input_context_acted
+                        && let Some(text) = key_down_event.keystroke.key_char.as_deref()
+                    {
+                        with_input_handler(this, |input_handler| {
+                            input_handler.replace_text_in_range(None, text);
+                        });
+                    }
+                    return Bool::YES;
+                }
+                if handled == Bool::YES {
                     return Bool::YES;
                 }
 
@@ -4480,9 +4542,35 @@ extern "C" fn insert_text(
 
         let text = text.to_str();
         let replacement_range = replacement_range.to_range();
-        with_input_handler(this, |input_handler| {
-            input_handler.replace_text_in_range(replacement_range, text)
-        });
+        let window_state = get_window_state(this);
+        let (should_defer, pending_prev) = {
+            let mut lock = window_state.as_ref().lock();
+            lock.input_context_acted = true;
+            let defer = lock.defer_direct_insert
+                && replacement_range.is_none()
+                && text.encode_utf16().count() == 1
+                && !text
+                    .chars()
+                    .all(|c| c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c));
+            lock.defer_direct_insert = false;
+            if defer {
+                let prev = lock.deferred_insert_text.replace(text.to_string());
+                (true, prev)
+            } else {
+                let prev = lock.deferred_insert_text.take();
+                (false, prev)
+            }
+        };
+        if let Some(prev) = pending_prev {
+            with_input_handler(this, |input_handler| {
+                input_handler.replace_text_in_range(None, &prev)
+            });
+        }
+        if !should_defer {
+            with_input_handler(this, |input_handler| {
+                input_handler.replace_text_in_range(replacement_range, text)
+            });
+        }
     }
 }
 
@@ -4503,12 +4591,36 @@ extern "C" fn set_marked_text(
         let selected_range = selected_range.to_range();
         let replacement_range = replacement_range.to_range();
         let text = text.to_str();
+        let pending_prev = {
+            let window_state = get_window_state(this);
+            let mut lock = window_state.as_ref().lock();
+            lock.input_context_acted = true;
+            lock.defer_direct_insert = false;
+            lock.deferred_insert_text.take()
+        };
+        if let Some(prev) = pending_prev {
+            with_input_handler(this, |input_handler| {
+                input_handler.replace_text_in_range(None, &prev)
+            });
+        }
         with_input_handler(this, |input_handler| {
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
     }
 }
 extern "C" fn unmark_text(this: &AnyObject, _: Sel) {
+    let pending_prev = {
+        let window_state = unsafe { get_window_state(this) };
+        let mut lock = window_state.as_ref().lock();
+        lock.input_context_acted = true;
+        lock.defer_direct_insert = false;
+        lock.deferred_insert_text.take()
+    };
+    if let Some(prev) = pending_prev {
+        with_input_handler(this, |input_handler| {
+            input_handler.replace_text_in_range(None, &prev)
+        });
+    }
     with_input_handler(this, |input_handler| input_handler.unmark_text());
 }
 
@@ -4547,14 +4659,16 @@ extern "C" fn attributed_substring_for_proposed_range(
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
+    lock.input_context_acted = true;
+    lock.defer_direct_insert = false;
     let keystroke = lock.keystroke_for_do_command.take();
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
+    if let Some(((keystroke, is_held), callback)) = keystroke.zip(event_callback.as_mut()) {
         let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
             keystroke,
-            is_held: false,
+            is_held,
             prefer_character_input: false,
         }));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);

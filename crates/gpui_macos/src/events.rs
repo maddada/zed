@@ -350,8 +350,17 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
         characters.to_str().to_string()
     };
+    let event_characters = unsafe {
+        let characters: *mut AnyObject = msg_send![native_event, characters];
+        characters.to_str().to_string()
+    };
     let mut key_char = None;
-    let first_char = characters.chars().next().map(|ch| u32::from(ch as u16));
+    // Only match single-character special key codes (Space, Tab, Enter, arrows, F-keys);
+    // multi-character synthetic Unicode events starting with a space or newline must not be
+    // collapsed into a single special key.
+    let first_char = (characters.encode_utf16().count() == 1)
+        .then(|| characters.chars().next().map(|ch| u32::from(ch as u16)))
+        .flatten();
     let modifiers = native_event.modifierFlags();
 
     let control = modifiers.contains(NSEventModifierFlags::Control);
@@ -462,24 +471,42 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                 chars_ignoring_modifiers = chars_with_cmd;
             }
 
-            if !control && !command && !function {
-                key_char = Some(chars_for_modified_key(
+            let layout_key_char = (!control && !command && !function).then(|| {
+                chars_for_modified_key(
                     native_event.keyCode(),
                     key_char_layout_modifiers(shift, alt, caps_lock),
-                ));
-            }
+                )
+            });
 
-            if shift
-                && chars_ignoring_modifiers
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase())
+            if let Some(layout_char) = layout_key_char.as_deref()
+                && is_synthetic_unicode_key_event(
+                    native_event.keyCode(),
+                    control,
+                    command,
+                    function,
+                    &event_characters,
+                    layout_char,
+                )
             {
-                chars_ignoring_modifiers
-            } else if shift {
-                shift = false;
-                chars_with_shift
+                key_char = Some(event_characters);
+                String::new()
             } else {
-                chars_ignoring_modifiers
+                if let Some(layout_char) = layout_key_char {
+                    key_char = Some(layout_char);
+                }
+
+                if shift
+                    && chars_ignoring_modifiers
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase())
+                {
+                    chars_ignoring_modifiers
+                } else if shift {
+                    shift = false;
+                    chars_with_shift
+                } else {
+                    chars_ignoring_modifiers
+                }
             }
         }
     };
@@ -495,6 +522,34 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         key,
         key_char,
     }
+}
+
+fn is_synthetic_unicode_text(text: &str) -> bool {
+    !text.is_empty()
+        && !text.chars().all(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || ('\u{F700}'..='\u{F8FF}').contains(&c)
+        })
+}
+
+/// True when a macOS `NSEvent` carries Unicode text injected via `CGEventKeyboardSetUnicodeString`
+/// (dictation tools, text expanders, automation) instead of a normal hardware key press. Such
+/// events commonly use key code 0 (`kVK_ANSI_A`) or an unmapped key code, so translating the key
+/// code through the keyboard layout would misidentify the event as `"a"`.
+fn is_synthetic_unicode_key_event(
+    key_code: CGKeyCode,
+    control: bool,
+    command: bool,
+    function: bool,
+    event_chars: &str,
+    layout_chars: &str,
+) -> bool {
+    !control
+        && !command
+        && !function
+        && is_synthetic_unicode_text(event_chars)
+        && event_chars != layout_chars
+        && (key_code == 0 || layout_chars.is_empty() || event_chars.chars().count() > 1)
 }
 
 fn always_use_command_layout() -> bool {
@@ -577,11 +632,13 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
             &mut buffer as *mut u16,
         );
         if dead_key_state != 0 {
+            // Flush dead-key state with an unmodified Space so Option+Space (U+00A0 NBSP on US
+            // layouts) is not appended after the dead accent.
             UCKeyTranslate(
                 keyboard_layout as *const c_void,
                 CG_SPACE_KEY,
                 kUCKeyActionDown,
-                modifiers,
+                NO_MOD,
                 keyboard_type,
                 kUCKeyTranslateNoDeadKeysMask,
                 &mut dead_key_state,
@@ -649,5 +706,54 @@ mod tests {
         assert_eq!(typed(KEY_SEMICOLON, false, false, true), ";");
         // Key bindings read the unmodified layout, which Caps Lock never changes.
         assert_eq!(chars_for_modified_key(KEY_A, NO_MOD), "a");
+        // Dead keys (Option+E = acute accent) flush to the accent alone, never with Option+Space NBSP.
+        const KEY_E: CGKeyCode = 0x0E;
+        assert_eq!(typed(KEY_E, false, true, false), "\u{00B4}");
+    }
+
+    #[test]
+    fn detects_synthetic_unicode_cgevents_without_affecting_hardware_keys() {
+        assert!(is_synthetic_unicode_key_event(
+            0, false, false, false, "b", "a"
+        ));
+        assert!(is_synthetic_unicode_key_event(
+            0,
+            false,
+            false,
+            false,
+            "Hello world",
+            "a"
+        ));
+        assert!(is_synthetic_unicode_key_event(
+            0, false, false, false, "é", "a"
+        ));
+        assert!(is_synthetic_unicode_key_event(
+            0, false, false, false, "👍", "a"
+        ));
+        assert!(is_synthetic_unicode_key_event(
+            0, false, false, false, "\n", "a"
+        ));
+        assert!(is_synthetic_unicode_key_event(
+            0xFFFF, false, false, false, "é", ""
+        ));
+        // Real hardware keys match layout_chars or have empty event_chars (dead key).
+        assert!(!is_synthetic_unicode_key_event(
+            0, false, false, false, "a", "a"
+        ));
+        assert!(!is_synthetic_unicode_key_event(
+            0, false, false, false, "å", "å"
+        ));
+        assert!(!is_synthetic_unicode_key_event(
+            14, false, false, false, "", "´"
+        ));
+        assert!(!is_synthetic_unicode_key_event(
+            0, true, false, false, "b", "a"
+        ));
+        assert!(!is_synthetic_unicode_key_event(
+            0, false, true, false, "b", "a"
+        ));
+        assert!(!is_synthetic_unicode_key_event(
+            0, false, false, false, "\u{001E}", "a"
+        ));
     }
 }

@@ -2367,10 +2367,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
+                        let mut still_composing = false;
                         if let Some(mut compose) = state.compose_state.take() {
                             compose.feed(keysym);
                             match compose.status() {
                                 xkb::Status::Composing => {
+                                    still_composing = true;
                                     keystroke.key_char = None;
                                     state.pre_edit_text =
                                         compose.utf8().or(keystroke_underlying_dead_key(keysym));
@@ -2396,7 +2398,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 }
                                 xkb::Status::Cancelled => {
                                     let pre_edit = state.pre_edit_text.take();
-                                    let new_pre_edit = keystroke_underlying_dead_key(keysym);
+                                    compose.feed(keysym);
+                                    still_composing = compose.status() == xkb::Status::Composing;
+                                    let new_pre_edit = if still_composing {
+                                        compose.utf8().or(keystroke_underlying_dead_key(keysym))
+                                    } else {
+                                        keystroke_underlying_dead_key(keysym)
+                                    };
                                     state.pre_edit_text = new_pre_edit.clone();
                                     drop(state);
                                     if let Some(pre_edit) = pre_edit {
@@ -2406,12 +2414,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         focused_window
                                             .handle_ime(ImeInput::SetMarkedText(current_key));
                                     }
-                                    compose.feed(keysym);
                                     state = client.borrow_mut();
                                 }
                                 _ => {}
                             }
                             state.compose_state = Some(compose);
+                        }
+                        if still_composing {
+                            return;
                         }
                         let input = PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: keystroke.clone(),

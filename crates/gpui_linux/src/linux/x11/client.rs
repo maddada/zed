@@ -363,13 +363,25 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.ximc.is_none() {
             return;
         }
         if !crate::fast::xim::is_handshake_complete(state.xim_handler.as_ref()) {
             return;
         }
-        state.xim_spot = None;
+        let scaled_bounds = bounds.scale(state.scale_factor);
+        let spot = xim::Point {
+            x: u32::from(scaled_bounds.origin.x + scaled_bounds.size.width) as i16,
+            y: u32::from(scaled_bounds.origin.y + scaled_bounds.size.height) as i16,
+        };
+        let Some(xim_window) = state.xim_handler.as_ref().map(|h| h.window) else {
+            return;
+        };
+        let told = Some((xim_window, spot.x, spot.y));
+        if state.xim_spot == told {
+            return;
+        }
+        state.xim_spot = told;
 
         let Some(mut ximc) = state.ximc.take() else {
             log::error!("bug: xim connection not set");
@@ -380,7 +392,6 @@ impl X11ClientStatePtr {
             state.ximc = Some(ximc);
             return;
         };
-        let scaled_bounds = bounds.scale(state.scale_factor);
         let ic_attributes = ximc
             .build_ic_attributes()
             .push(
@@ -390,13 +401,7 @@ impl X11ClientStatePtr {
             .push(xim::AttributeName::ClientWindow, xim_handler.window)
             .push(xim::AttributeName::FocusWindow, xim_handler.window)
             .nested_list(xim::AttributeName::PreeditAttributes, |b| {
-                b.push(
-                    xim::AttributeName::SpotLocation,
-                    xim::Point {
-                        x: u32::from(scaled_bounds.origin.x + scaled_bounds.size.width) as i16,
-                        y: u32::from(scaled_bounds.origin.y + scaled_bounds.size.height) as i16,
-                    },
-                );
+                b.push(xim::AttributeName::SpotLocation, spot);
             })
             .build();
         let _ = ximc
@@ -1395,6 +1400,7 @@ impl X11Client {
                         return Some(());
                     }
 
+                    let mut still_composing = false;
                     if let Some(mut compose_state) = state.compose_state.take() {
                         compose_state.feed(keysym);
                         match compose_state.status() {
@@ -1412,6 +1418,7 @@ impl X11Client {
                                 }
                             }
                             xkbc::Status::Composing => {
+                                still_composing = true;
                                 keystroke.key_char = None;
                                 state.pre_edit_text = compose_state
                                     .utf8()
@@ -1424,19 +1431,31 @@ impl X11Client {
                             }
                             xkbc::Status::Cancelled => {
                                 let pre_edit = state.pre_edit_text.take();
+                                compose_state.feed(keysym);
+                                still_composing = compose_state.status() == xkbc::Status::Composing;
+                                let new_pre_edit = if still_composing {
+                                    compose_state
+                                        .utf8()
+                                        .or(keystroke_underlying_dead_key(keysym))
+                                } else {
+                                    keystroke_underlying_dead_key(keysym)
+                                };
+                                state.pre_edit_text = new_pre_edit.clone();
                                 drop(state);
                                 if let Some(pre_edit) = pre_edit {
                                     window.handle_ime_commit(pre_edit);
                                 }
-                                if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
+                                if let Some(current_key) = new_pre_edit {
                                     window.handle_ime_preedit(current_key);
                                 }
                                 state = self.0.borrow_mut();
-                                compose_state.feed(keysym);
                             }
                             _ => {}
                         }
                         state.compose_state = Some(compose_state);
+                    }
+                    if still_composing {
+                        return Some(());
                     }
                     keystroke
                 };

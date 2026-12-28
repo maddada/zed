@@ -165,9 +165,11 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+            WM_DEADCHAR => self.handle_deadchar_msg(),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -488,7 +490,12 @@ impl WindowsWindowInner {
 
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
-    pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    pub(crate) fn handle_keydown_msg(
+        &self,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         let Some(input) = handle_key_event(
             wparam,
             lparam,
@@ -504,6 +511,27 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
+        // For an input handler that wants Win32 `TranslateMessage` to process dead keys and AltGr
+        // characters (e.g. a windowless browser page whose keystroke interceptor stops propagation
+        // to GPUI bindings), still return `Some(1)` for non-system text/dead/AltGr `WM_KEYDOWN`
+        // messages so Windows generates `WM_DEADCHAR` and `WM_CHAR`.
+        let translate_platform_char = msg == WM_KEYDOWN
+            && matches!(
+                &input,
+                PlatformInput::KeyDown(event)
+                    if !event.keystroke.modifiers.platform
+                        && (self.state.dead_key_pending.get()
+                            || event.prefer_character_input
+                            || (!event.keystroke.modifiers.control
+                                && !event.keystroke.modifiers.alt
+                                && event.keystroke.key_char.is_some()))
+            )
+            && self
+                .with_input_handler(|input_handler| {
+                    input_handler.query_prefers_platform_text_input()
+                })
+                .unwrap_or(false);
+
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -514,7 +542,16 @@ impl WindowsWindowInner {
 
         self.state.callbacks.input.set(Some(func));
 
-        if handled { Some(0) } else { Some(1) }
+        if handled && !translate_platform_char {
+            Some(0)
+        } else {
+            Some(1)
+        }
+    }
+
+    fn handle_deadchar_msg(&self) -> Option<isize> {
+        self.state.dead_key_pending.set(true);
+        Some(0)
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -535,6 +572,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+        self.state.dead_key_pending.set(false);
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
@@ -789,8 +827,19 @@ impl WindowsWindowInner {
     }
 
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        self.state.dead_key_pending.set(false);
         let ctx = ImeContext::get(handle)?;
         self.handle_ime_composition_inner(*ctx, lparam)
+    }
+
+    fn handle_ime_end_composition(&self) -> Option<isize> {
+        self.state.dead_key_pending.set(false);
+        self.with_input_handler(|input_handler| {
+            if input_handler.marked_text_range().is_some() {
+                input_handler.unmark_text();
+            }
+        });
+        None
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -893,6 +942,7 @@ impl WindowsWindowInner {
         let this = self.clone();
 
         if !activated {
+            this.state.dead_key_pending.set(false);
             this.restore_cursor_after_hide();
         }
 

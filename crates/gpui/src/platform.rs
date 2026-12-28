@@ -2440,6 +2440,18 @@ impl PlatformInputHandler {
             .unwrap_or(false)
     }
 
+    /// See [`InputHandler::prefers_platform_text_input`].
+    pub fn query_prefers_platform_text_input(&mut self) -> bool {
+        let focus_id = self.focus_id;
+        self.cx
+            .update(|window, cx| {
+                focus_id.is_some()
+                    && window.focus == focus_id
+                    && self.handler.prefers_platform_text_input(window, cx)
+            })
+            .unwrap_or(false)
+    }
+
     /// See [`InputHandler::text_input_configuration`].
     pub fn text_input_configuration(
         &mut self,
@@ -2656,6 +2668,17 @@ pub trait InputHandler: 'static {
     /// character input (e.g. Vim insert mode returns `true`, normal mode returns `false`).
     /// The terminal keeps the default `false` so that raw keys reach the terminal process.
     fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        false
+    }
+
+    /// Whether this handler wants platform text input (macOS `NSTextInputContext` for dead keys,
+    /// Press-and-Hold and synthetic Unicode events; Windows `TranslateMessage` for dead keys and
+    /// AltGr) to run for non-shortcut keys even when a keystroke interceptor stops propagation to
+    /// GPUI key bindings.
+    ///
+    /// Defaults to `false`. Embedded surfaces such as windowless browser pages override this to
+    /// `true` without changing normal GPUI views.
+    fn prefers_platform_text_input(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
         false
     }
 
