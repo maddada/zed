@@ -34,8 +34,14 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::{
-    cell::Cell, collections::HashMap, iter, mem, mem::MaybeUninit, ops::Range, ptr, slice,
+    cell::Cell,
+    collections::HashMap,
+    iter, mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 // Exported to metal
@@ -175,11 +181,25 @@ impl InstanceBufferPool {
     }
 }
 
-enum DisplayLinkMode {
-    Detached,
-    Attached {
-        drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
-    },
+/// How drawing a frame to the screen went.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawOutcome {
+    /// How long it waited for the layer to have a drawable free. Anything but
+    /// next to nothing means every drawable was still queued.
+    pub waited: Duration,
+    /// The layer had no drawable for so long that it gave up. The frame was not
+    /// shown and has to be presented again.
+    pub lost: bool,
+}
+
+impl DrawOutcome {
+    /// The outcome of a frame drawn to several layers.
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            waited: self.waited.max(other.waited),
+            lost: self.lost || other.lost,
+        }
+    }
 }
 
 pub struct MetalRenderer {
@@ -188,17 +208,18 @@ pub struct MetalRenderer {
     is_apple_gpu: bool,
     pub(crate) is_unified_memory: bool,
     presents_with_transaction: bool,
-    display_link_mode: DisplayLinkMode,
     /// For headless rendering, tracks whether output should be opaque
     pub(crate) opaque: bool,
     pub(crate) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pub(crate) paths_rasterization_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub(crate) paths_rasterization_pipeline_state:
+        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     path_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pub(crate) polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub(crate) polychrome_sprites_pipeline_state:
+        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Single-plane BGRA surfaces (`kCVPixelFormatType_32BGRA`), drawn without a copy.
     surfaces_bgra_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -284,7 +305,6 @@ impl MetalRenderer {
         // presentation cost, even when `test-support` is compiled in.
         #[cfg(all(feature = "test-support", debug_assertions))]
         layer.setFramebufferOnly(false);
-        layer.setAllowsNextDrawableTimeout(false);
         layer.setNeedsDisplayOnBoundsChange(true);
         // UIKit sizes a view's backing layer itself; only AppKit-hosted
         // layers need to track their superlayer's bounds.
@@ -526,7 +546,6 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
-            display_link_mode: DisplayLinkMode::Detached,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -573,46 +592,6 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
-    }
-
-    /// Draw the next frame into `drawable` instead of asking the layer for one.
-    ///
-    /// A `CAMetalDisplayLink` hands out each frame's drawable early enough for
-    /// the frame to reach the display on time; `nextDrawable` would instead
-    /// wait for the compositor to release one. Pass `None` once the frame is
-    /// done, so a drawable the frame did not use goes back to the layer.
-    ///
-    /// Returns the drawable this replaces: after a frame, `Some` means the
-    /// frame neither drew nor presented.
-    ///
-    /// This is a setter rather than a guard scoped to one frame because the
-    /// window releases its lock on the renderer while GPUI draws.
-    pub fn set_frame_drawable(
-        &mut self,
-        drawable: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
-    ) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
-        match &mut self.display_link_mode {
-            DisplayLinkMode::Attached { drawable: current } => mem::replace(current, drawable),
-            DisplayLinkMode::Detached => {
-                // Only a live link hands out drawables, and a link is detached
-                // only after it has been invalidated.
-                debug_assert!(
-                    drawable.is_none(),
-                    "received a display link drawable while detached"
-                );
-                None
-            }
-        }
-    }
-
-    /// Record whether a `CAMetalDisplayLink` drives the layer. While one
-    /// does, frames are drawn only into the drawables it hands out.
-    pub fn set_display_link_attached(&mut self, attached: bool) {
-        self.display_link_mode = if attached {
-            DisplayLinkMode::Attached { drawable: None }
-        } else {
-            DisplayLinkMode::Detached
-        };
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -676,7 +655,10 @@ impl MetalRenderer {
         }
     }
 
-    pub(crate) fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
+    pub(crate) fn update_path_intermediate_textures(
+        &mut self,
+        size: Size<DevicePixels>,
+    ) -> Result<()> {
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
@@ -721,37 +703,32 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
+    /// Draws the scene and presents it, and says how that went.
+    pub fn draw(&mut self, scene: &Scene) -> DrawOutcome {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return DrawOutcome::default();
             }
         };
-        let drawable = match &mut self.display_link_mode {
-            DisplayLinkMode::Attached { drawable } => {
-                let Some(drawable) = drawable.take() else {
-                    log::error!("skipped a frame drawn outside its display link's update");
-                    return;
-                };
-                drawable
-            }
-            DisplayLinkMode::Detached => {
-                let Some(drawable) = layer.nextDrawable() else {
-                    log::error!(
-                        "failed to retrieve next drawable, drawable size: {:?}",
-                        layer.drawableSize()
-                    );
-                    return;
-                };
-                drawable
-            }
+        let asked = Instant::now();
+        let next = layer.nextDrawable();
+        let mut outcome = DrawOutcome {
+            waited: asked.elapsed(),
+            lost: false,
         };
-        // A display link's drawable was sized when the link handed it out,
-        // which can be before a resize the layer has since taken.
+        let Some(drawable) = next else {
+            let size = layer.drawableSize();
+            log::error!("failed to retrieve next drawable, drawable size: {size:?}");
+            // Without a size there is never one, so another try is no use.
+            outcome.lost = size.width > 0. && size.height > 0.;
+            return outcome;
+        };
+        // The drawable was sized when the layer handed it out, which can be
+        // before a resize the layer has since taken.
         let texture = drawable.texture();
         let viewport_size: Size<DevicePixels> = size(
             (texture.width() as i32).into(),
@@ -762,7 +739,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return outcome;
             }
         };
 
@@ -774,6 +751,7 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        outcome
     }
 
     pub(crate) fn render_frame(
@@ -850,7 +828,8 @@ impl MetalRenderer {
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
         );
-        // CAMetalDisplayLink owns the drawable, so render into a texture we own.
+        // Taking a drawable would cost the window one of its few drawables,
+        // so render into a texture we own.
         self.render_offscreen(scene, viewport_size)
     }
 
@@ -2497,7 +2476,10 @@ pub(crate) struct InstanceBindings {
     pub(crate) surfaces: InstanceBinding,
 }
 
-pub(crate) fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+pub(crate) fn write_instances(
+    scene: &Scene,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
         shadows: writer.write(&scene.shadows)?,
@@ -2832,51 +2814,6 @@ mod tests {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn display_link_mode_consumes_and_clears_drawables() -> Result<()> {
-        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
-        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
-        let drawable = renderer
-            .layer()
-            .and_then(|layer| layer.nextDrawable())
-            .context("window renderer must supply a drawable")?;
-
-        renderer.set_display_link_attached(true);
-        assert!(matches!(
-            renderer.display_link_mode,
-            DisplayLinkMode::Attached { drawable: None }
-        ));
-        assert!(
-            renderer
-                .set_frame_drawable(Some(drawable.clone()))
-                .is_none()
-        );
-        assert!(matches!(
-            renderer.display_link_mode,
-            DisplayLinkMode::Attached { drawable: Some(_) }
-        ));
-        renderer.draw(&Scene::default());
-        assert!(matches!(
-            renderer.display_link_mode,
-            DisplayLinkMode::Attached { drawable: None }
-        ));
-        // A frame that drew consumed its drawable; one that didn't hands it back.
-        assert!(
-            renderer
-                .set_frame_drawable(Some(drawable.clone()))
-                .is_none()
-        );
-        assert!(renderer.set_frame_drawable(None).is_some());
-
-        renderer.set_frame_drawable(Some(drawable));
-        renderer.set_display_link_attached(false);
-        assert!(matches!(
-            renderer.display_link_mode,
-            DisplayLinkMode::Detached
-        ));
         Ok(())
     }
 
