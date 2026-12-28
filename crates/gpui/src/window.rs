@@ -3270,6 +3270,8 @@ impl Window {
     pub(crate) fn follow_zoom(&mut self, cx: &mut App) {
         if self.zoom != cx.zoom() {
             self.zoom = cx.zoom();
+            // The same regions are other places on the display now.
+            self.applied_frosted_regions = None;
             #[cfg(target_os = "macos")]
             if let Some(position) = self.traffic_light_position {
                 self.set_traffic_light_position(position);
