@@ -71,8 +71,8 @@ impl PaintedGroup {
     ///
     /// Without a texture of its own a group reads its images and glyphs from the window's atlas in
     /// every frame. Once one of its images is dropped, or the graphics device is lost, something
-    /// else can stand in their place. With the Metal renderer it has a texture, and this is always
-    /// true.
+    /// else can stand in their place. With the Metal renderer that can only happen when its texture
+    /// is made again, but this does not tell the two apart.
     pub fn is_whole(&self) -> bool {
         let (before, now) = (self.atlas_freed.get(), self.atlas.times_freed());
         if before == now {
