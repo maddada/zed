@@ -6,7 +6,10 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -171,17 +174,40 @@ struct FrameDemand {
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
     presented: Cell<bool>,
+    /// Whether the next tick passes without a frame.
+    held: Cell<bool>,
+    last_held: Cell<Option<Instant>>,
 }
 
 impl FrameDemand {
     fn stop(&self) {
         self.active.set(false);
         self.presented.set(false);
+        self.held.set(false);
     }
 
     fn wake(&self) -> bool {
         self.woken.set(true);
         self.active.get()
+    }
+
+    /// Lets the next tick pass without a frame if the frame just presented had
+    /// to `wait` for a drawable: then every drawable was still queued, and each
+    /// later frame would queue behind it and be seen a refresh late for as long
+    /// as frames keep coming. One tick without a frame empties the queue. Not
+    /// again right away: where the graphics processor is what is too slow, that
+    /// would only cost frames.
+    fn hold_after_wait(&self, wait: Duration, now: Instant) {
+        const QUEUED: Duration = Duration::from_millis(2);
+        const PAUSE: Duration = Duration::from_millis(500);
+        let lately = self
+            .last_held
+            .get()
+            .is_some_and(|last| now.duration_since(last) < PAUSE);
+        if self.active.get() && wait >= QUEUED && !lately {
+            self.held.set(true);
+            self.last_held.set(Some(now));
+        }
     }
 
     fn can_draw_early(&self) -> bool {
@@ -257,6 +283,16 @@ impl DisplayLinkFrames {
 
     pub fn did_present(&self) {
         self.demand.presented.set(true);
+    }
+
+    /// Notes how long the frame just presented waited for its drawable.
+    pub fn waited(&self, wait: Duration) {
+        self.demand.hold_after_wait(wait, Instant::now());
+    }
+
+    /// Whether this tick passes without a frame.
+    pub fn take_held(&self) -> bool {
+        self.demand.held.take()
     }
 
     /// Whether an input-triggered draw can present immediately without

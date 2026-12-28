@@ -935,6 +935,12 @@ impl MacWindowState {
         }
     }
 
+    fn note_drawable_wait(&self) {
+        if let FrameSource::View(frames) = &self.frame_source {
+            frames.waited(self.renderer.drawable_wait());
+        }
+    }
+
     fn stop_display_link(&mut self) {
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
@@ -2464,13 +2470,15 @@ impl PlatformWindow for MacWindow {
         }
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+        this.note_drawable_wait();
     }
 
     fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
         if let Some(view_link) = &self.2 {
             view_link.did_present();
         }
-        crate::fast::composition::draw_composed(&self.0, scene)
+        crate::fast::composition::draw_composed(&self.0, scene);
+        self.0.lock().note_drawable_wait();
     }
 
     fn enable_window_composition(&self) -> anyhow::Result<()> {
@@ -4331,6 +4339,9 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
+    if frames.take_held() {
+        return;
+    }
     let frames = frames.clone();
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
