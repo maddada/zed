@@ -3,12 +3,28 @@
 //! message pump overlap with GPU execution instead of stalling the main thread
 //! while preserving the zero-flicker guarantee before `vkQueuePresentKHR`.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SendError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// CDXC:PlatformSupport 2026-12-28 WHY:
+/// The whole app froze, for 20 seconds or for good, when a small window closed or got a new size while another window was drawing: NVIDIA's driver did not come back from `vkDestroySwapchainKHR`, often with an Xid 31 or 32 in the kernel log. Before it destroys a swapchain wgpu calls `vkDeviceWaitIdle`, which Vulkan allows only while no other thread uses a queue of the device. wgpu locks its queue for submits and presents but not for that wait, and every window presents from a thread of its own here. So a present and a change of any window's swapchain take turns.
+static QUEUE_USE: Mutex<()> = Mutex::new(());
+
+fn queue_use() -> MutexGuard<'static, ()> {
+    QUEUE_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs `change`, which configures or drops a window's surface, while no window presents a frame.
+pub(crate) fn change_swapchain<T>(change: impl FnOnce() -> T) -> T {
+    let _queue = queue_use();
+    change()
+}
 
 pub(crate) struct PendingPresent {
     pub(crate) device: Arc<wgpu::Device>,
@@ -86,5 +102,6 @@ pub(crate) fn present_after_wait(job: PendingPresent) {
     }) {
         log::warn!("Waiting for the frame before presenting it failed: {error:?}");
     }
+    let _queue = queue_use();
     job.queue.present(job.frame);
 }
