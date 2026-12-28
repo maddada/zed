@@ -41,15 +41,12 @@ pub(crate) fn compile(scene: &mut Scene) {
     let mut stack = vec![new_scene()];
     let mut shapes = Vec::new();
     let mut redundant = Vec::new();
-    #[cfg(target_os = "macos")]
     let mut narrowed = Narrowed::default();
     for operation in &operations {
-        #[cfg(target_os = "macos")]
         if narrowed.take(operation, shapes.len(), stack.last_mut().unwrap()) {
             continue;
         }
         match operation {
-            #[cfg(target_os = "macos")]
             PaintOperation::FastRoundedClip(ClipOperation::Narrow(_)) => {
                 unreachable!("taken by `Narrowed`")
             }
@@ -135,11 +132,9 @@ pub(crate) fn compile(scene: &mut Scene) {
 }
 
 /// The `ClipOperation::Narrow` scopes open while compiling, innermost last.
-#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Narrowed(Vec<NarrowScope>);
 
-#[cfg(target_os = "macos")]
 struct NarrowScope {
     /// The rectangle, inside those of the scopes around it.
     bounds: crate::Bounds<crate::ScaledPixels>,
@@ -150,7 +145,6 @@ struct NarrowScope {
     effects: usize,
 }
 
-#[cfg(target_os = "macos")]
 impl Narrowed {
     /// Draws `operation` into `scene` if a scope changes how it is drawn, returning whether that
     /// was so. `clips` is how many rounded clips are open.
@@ -174,6 +168,7 @@ impl Narrowed {
             PaintOperation::FastRoundedClip(ClipOperation::End) if scope.clips == clips => {
                 self.0.pop();
             }
+            #[cfg(target_os = "macos")]
             PaintOperation::EndEffect => {
                 scope.effects = scope.effects.saturating_sub(1);
                 return false;
@@ -193,6 +188,7 @@ impl Narrowed {
             PaintOperation::StartLayer(bounds) => {
                 scene.push_layer(bounds.intersect(&scope.bounds));
             }
+            #[cfg(target_os = "macos")]
             PaintOperation::StartEffect {
                 effect,
                 bounds,

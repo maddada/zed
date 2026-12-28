@@ -1294,7 +1294,6 @@ pub struct Window {
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) global_ids: crate::fast::global_id::GlobalIdCache,
     pub(crate) retained_state: crate::fast::retained::RetainedState,
-    #[cfg(target_os = "macos")]
     pub(crate) pictured_states: crate::painted_group::states::PicturedStates,
     pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
     pub(crate) fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache,
@@ -2540,7 +2539,6 @@ impl Window {
             element_id_stack: ElementIdStack::default(),
             global_ids: crate::fast::global_id::GlobalIdCache::default(),
             retained_state: crate::fast::retained::RetainedState::new(cx),
-            #[cfg(target_os = "macos")]
             pictured_states: Default::default(),
             text_style_stack: crate::fast::text_style::TextStyleStack::default(),
             fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache::default(),
@@ -4180,7 +4178,6 @@ impl Window {
         crate::fast::global_id::GlobalIdCache::finish_frame(&mut self.global_ids);
         crate::fast::retained::finish_retained_frame(self);
         self.next_frame.finish(&mut self.rendered_frame);
-        #[cfg(target_os = "macos")]
         crate::painted_group::states::finish_frame(self);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -8324,7 +8321,6 @@ impl Window {
             .element_states
             .remove(&key)
             .or_else(|| self.rendered_frame.element_states.remove(&key));
-        #[cfg(target_os = "macos")]
         let state = state.or_else(|| self.pictured_states.take(&key));
         (key, state)
     }

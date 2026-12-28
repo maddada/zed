@@ -1,6 +1,10 @@
 //! Painted content kept as a texture, to be placed again with a scale, an opacity and round
 //! corners.
 //!
+//! Only the Metal renderer has these textures. Elsewhere a group is drawn again from what was
+//! painted into it, at its own size and as opaque as it was recorded: see [`Window::paint_group`].
+//! That still leaves out laying its content out and painting it, which is what costs the time.
+//!
 //! Elements have no transform, and a surface has neither an opacity nor rounded corners. A group
 //! has all three for anything it holds, and moving one costs a single textured quad: its content
 //! is neither laid out, painted nor rasterized again until it is recorded again.
@@ -24,9 +28,11 @@ pub(crate) mod states;
 pub use live::*;
 
 use crate::{
-    App, Bounds, ContentMask, Corners, PaintEffect, Pixels, Point, ScaledPixels, Scene,
-    ShaderEffect, Size, Window, fast::retained::PaintStatus,
+    App, Bounds, ContentMask, Corners, Pixels, Point, ScaledPixels, Scene, Size, Window,
+    fast::retained::PaintStatus,
 };
+#[cfg(target_os = "macos")]
+use crate::{PaintEffect, ShaderEffect};
 use std::{mem, rc::Rc, sync::Arc};
 
 /// A picture of something painted. Cheap to clone.
@@ -37,9 +43,11 @@ use std::{mem, rc::Rc, sync::Arc};
 /// keeps their element states while it is held: see [`Window::capture_view`].
 #[derive(Clone)]
 pub struct PaintedGroup {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     id: u64,
     size: Size<Pixels>,
     /// The size of its content.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     content: Size<ScaledPixels>,
     scene: Arc<Scene>,
     _states: Option<Rc<states::HeldStates>>,
@@ -168,6 +176,34 @@ impl Window {
     /// group's own under them, because they are blended with each other first. Paint an opaque
     /// background into the group to have them exact. Images drawn at another size than their own
     /// can be 1 in 255 off, as they are when they move by a fraction of their pixels.
+    ///
+    /// Without the Metal renderer's textures it shows at its own size, fully opaque and with square
+    /// corners, whatever `at` asks for, and it is exactly what its content would be, painted there.
+    #[cfg(not(target_os = "macos"))]
+    pub fn paint_group(&mut self, group: &PaintedGroup, at: GroupPlacement) {
+        let size = Size::default();
+        let origin = self.snap_bounds(Bounds::new(at.origin, size)).origin;
+        let clip = ContentMask {
+            bounds: at.clip.intersect(&Bounds::new(at.origin, group.size)),
+        };
+        self.with_content_mask(Some(clip), |window| {
+            crate::fast::layers::paint::draw_into_frame(
+                window,
+                group.scene.paint_operations.iter(),
+                origin,
+            );
+        });
+    }
+
+    /// Shows a recorded group at the current z-index, clipped to the current content mask. Only
+    /// call this while painting.
+    ///
+    /// At a scale and an opacity of 1 it is what its content would be, painted there: the same
+    /// pixels, up to 2 in 255 where translucent pieces overlap without anything opaque of the
+    /// group's own under them, because they are blended with each other first. Paint an opaque
+    /// background into the group to have them exact. Images drawn at another size than their own
+    /// can be 1 in 255 off, as they are when they move by a fraction of their pixels.
+    #[cfg(target_os = "macos")]
     pub fn paint_group(&mut self, group: &PaintedGroup, at: GroupPlacement) {
         let factor = self.scale_factor();
         let origin = if at.scale == 1. {

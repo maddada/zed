@@ -48,6 +48,7 @@ pub(super) fn moved_scene(
             PaintOperation::FastRoundedClip(clip) => {
                 rounded_clip::record(&mut scene, clip.translated(delta))
             }
+            #[cfg(target_os = "macos")]
             PaintOperation::StartEffect {
                 effect,
                 bounds,
@@ -58,6 +59,7 @@ pub(super) fn moved_scene(
                 };
                 scene.push_effect(effect.clone(), moved(*bounds), content_mask);
             }
+            #[cfg(target_os = "macos")]
             PaintOperation::EndEffect => scene.pop_effect(),
         }
     }
