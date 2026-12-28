@@ -2624,7 +2624,12 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
-        self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
+        // Not noted during a drag: hover styles rest then, and what shows a drop notes its own
+        // (`compute_style_internal`).
+        self.hovered = hitbox.map(|hitbox| match cx.has_active_drag() {
+            true => hitbox.id.hovered_now(window),
+            false => hitbox.is_hovered(window),
+        });
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
             |element_state, window| {
@@ -2978,6 +2983,10 @@ impl Interactivity {
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                // Hover styles rest during a drag, so crossing the element changes nothing.
+                if cx.has_active_drag() {
+                    return;
+                }
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
                     .as_ref()
@@ -3002,6 +3011,9 @@ impl Interactivity {
                 let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if cx.has_active_drag() {
+                        return;
+                    }
                     let group_hovered = group_hitbox_id.is_hovered(window);
                     let was_group_hovered = hover_state
                         .as_ref()
