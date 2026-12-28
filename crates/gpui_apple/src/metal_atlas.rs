@@ -2,7 +2,7 @@ use anyhow::{Context as _, Result, ensure};
 use etagere::BucketedAtlasAllocator;
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -57,6 +57,14 @@ impl PlatformAtlas for MetalAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn times_freed(&self) -> u64 {
+        self.0.lock().times_freed()
+    }
+
+    fn freed_since(&self, since: u64, tiles: &[(AtlasTextureId, TileId)]) -> bool {
+        self.0.lock().freed_since(since, tiles)
     }
 }
 
