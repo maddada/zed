@@ -4277,6 +4277,15 @@ fn metal_frame(
     update: &objc2_quartz_core::CAMetalDisplayLinkUpdate,
 ) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+    {
+        #[link(name = "QuartzCore", kind = "framework")]
+        unsafe extern "C" {
+            fn CACurrentMediaTime() -> f64;
+        }
+        let ahead = update.targetPresentationTimestamp() - unsafe { CACurrentMediaTime() };
+        let now = std::time::Instant::now();
+        gpui::measure::due(now + std::time::Duration::from_secs_f64(ahead.max(0.0)));
+    }
     let mut lock = window_state.lock();
     let FrameSource::Metal(metal_frames) = &lock.frame_source else {
         return;

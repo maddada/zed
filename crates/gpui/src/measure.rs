@@ -19,6 +19,8 @@ pub struct Picture {
     pub handed: Instant,
     /// On screen, where the system tells.
     pub shown: Option<Instant>,
+    /// When the system planned to show it, where it says so beforehand.
+    pub due: Option<Instant>,
     /// Where the pointer was for the window while it drew.
     pub pointer: (f32, f32),
 }
@@ -26,6 +28,7 @@ pub struct Picture {
 static ON: AtomicBool = AtomicBool::new(false);
 static PICTURES: Mutex<Vec<Picture>> = Mutex::new(Vec::new());
 static NOTE: Mutex<String> = Mutex::new(String::new());
+static DUE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Notes pictures from now on.
 pub fn start() {
@@ -68,6 +71,7 @@ pub(crate) fn drawn(window: u64, began: Instant, pointer: (f32, f32)) {
             drawn: now,
             handed: now,
             shown: None,
+            due: DUE.lock().unwrap().take(),
             pointer,
         });
     }
@@ -86,6 +90,11 @@ pub fn current() -> Option<usize> {
     ON.load(Ordering::Acquire)
         .then(|| PICTURES.lock().unwrap().len().checked_sub(1))
         .flatten()
+}
+
+/// When the picture drawn next is planned to come on screen.
+pub fn due(at: Instant) {
+    *DUE.lock().unwrap() = Some(at);
 }
 
 /// It came on screen.
