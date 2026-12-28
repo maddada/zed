@@ -5,6 +5,7 @@ mod cached_layout;
 mod dependencies;
 mod dispatch;
 mod dynamic_textures;
+mod fonts;
 mod global_id;
 mod interactive_text;
 mod layers;
