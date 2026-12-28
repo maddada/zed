@@ -62,8 +62,9 @@ impl Window {
 
         let origin = self.snap_bounds(bounds).origin;
         let scene = moved_scene(&frame.scene, operations, opposite(origin));
+        let atlas_freed = frame.atlas_freed;
         let states = self.pictured_states.hold(states);
-        Some(self.painted_group(id, bounds, scene, Some(states)))
+        Some(self.painted_group(id, bounds, scene, atlas_freed, Some(states)))
     }
 }
 

@@ -63,7 +63,7 @@ use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
+use std::collections::{VecDeque, hash_map::Entry};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::ops;
@@ -1883,6 +1883,18 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// How many tiles were freed so far. Another tile can take the place of a freed one, so paint
+    /// kept from before may read something else there. See `PaintedGroup::is_whole`.
+    fn times_freed(&self) -> u64 {
+        0
+    }
+
+    /// Whether one of `tiles` was freed since `times_freed` was `since`. Also true when that is
+    /// too long ago to tell.
+    fn freed_since(&self, _since: u64, _tiles: &[(AtlasTextureId, TileId)]) -> bool {
+        false
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -1904,13 +1916,21 @@ pub trait AtlasBackend {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    times_freed: u64,
+    /// The last tiles freed, newest last.
+    freed: VecDeque<(AtlasTextureId, TileId)>,
     pub backend: Backend,
 }
+
+/// How many freed tiles an atlas remembers.
+const FREED_TILES_KEPT: usize = 256;
 
 impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            times_freed: 0,
+            freed: VecDeque::new(),
             backend,
         }
     }
@@ -1921,7 +1941,20 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        // One more than it remembers, so `freed_since` holds for every tile from before.
+        self.times_freed += 1;
+        self.freed.clear();
         reset_backend(&mut self.backend);
+    }
+
+    pub fn times_freed(&self) -> u64 {
+        self.times_freed
+    }
+
+    pub fn freed_since(&self, since: u64, tiles: &[(AtlasTextureId, TileId)]) -> bool {
+        let count = (self.times_freed - since) as usize;
+        let mut newest = self.freed.iter().rev().take(count);
+        count > self.freed.len() || newest.any(|freed| tiles.contains(freed))
     }
 }
 
@@ -1955,6 +1988,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
+            self.times_freed += 1;
+            if self.freed.len() == FREED_TILES_KEPT {
+                self.freed.pop_front();
+            }
+            self.freed.push_back((tile.texture_id, tile.tile_id));
             self.backend.remove(tile);
         }
     }
@@ -2011,6 +2049,14 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn times_freed(&self) -> u64 {
+        self.0.lock().times_freed()
+    }
+
+    fn freed_since(&self, since: u64, tiles: &[(AtlasTextureId, TileId)]) -> bool {
+        self.0.lock().freed_since(since, tiles)
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

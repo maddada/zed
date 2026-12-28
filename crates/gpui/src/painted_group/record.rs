@@ -83,7 +83,7 @@ impl Window {
             .accessed_element_states
             .extend(states.iter().cloned());
         let states = self.pictured_states.hold(frame.accessed_element_states);
-        self.painted_group(id, bounds, scene, Some(states))
+        self.painted_group(id, bounds, scene, self.next_frame.atlas_freed, Some(states))
     }
 }
 

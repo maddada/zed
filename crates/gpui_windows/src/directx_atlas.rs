@@ -10,7 +10,7 @@ use windows::Win32::Graphics::{
 
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
 
 pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
@@ -88,6 +88,14 @@ impl PlatformAtlas for DirectXAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn times_freed(&self) -> u64 {
+        self.0.lock().times_freed()
+    }
+
+    fn freed_since(&self, since: u64, tiles: &[(AtlasTextureId, TileId)]) -> bool {
+        self.0.lock().freed_since(since, tiles)
     }
 }
 
