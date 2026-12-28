@@ -27,7 +27,6 @@ pub(crate) enum ClipOperation {
     /// painted with wider content masks, which its operations keep. Compiling narrows the masks
     /// of the primitives drawn, so unlike `Begin` it costs the renderer nothing. See
     /// `painted_group::pictured`.
-    #[cfg(target_os = "macos")]
     Narrow(Bounds<ScaledPixels>),
     End,
 }
@@ -39,7 +38,6 @@ impl ClipOperation {
                 shape.bounds.origin += delta;
                 Self::Begin(shape)
             }
-            #[cfg(target_os = "macos")]
             Self::Narrow(mut bounds) => {
                 bounds.origin += delta;
                 Self::Narrow(bounds)
@@ -69,7 +67,6 @@ impl ClipOperation {
                     hasher.write_u32(value.0.to_bits());
                 }
             }
-            #[cfg(target_os = "macos")]
             Self::Narrow(bounds) => {
                 hasher.write_u8(5);
                 for value in [
@@ -223,7 +220,6 @@ pub(crate) fn record(scene: &mut Scene, operation: ClipOperation) {
         ClipOperation::Begin(shape) => {
             scene.fast_rounded_clip.begin(index, shape);
         }
-        #[cfg(target_os = "macos")]
         ClipOperation::Narrow(bounds) => {
             let shape = Shape {
                 bounds,
@@ -251,7 +247,6 @@ pub(crate) fn track(
 ) -> anyhow::Result<()> {
     match operation {
         ClipOperation::Begin(_) => active.push(operation),
-        #[cfg(target_os = "macos")]
         ClipOperation::Narrow(_) => active.push(operation),
         ClipOperation::End => {
             anyhow::ensure!(
