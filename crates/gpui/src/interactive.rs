@@ -832,6 +832,49 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// The same event with its lengths in the points of a window drawn `zoom` times as big.
+    pub(crate) fn in_zoomed_points(mut self, zoom: f32) -> Self {
+        if zoom == 1.0 {
+            return self;
+        }
+        match &mut self {
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_) => {}
+            PlatformInput::MouseDown(event) => event.position = event.position / zoom,
+            PlatformInput::MouseUp(event) => event.position = event.position / zoom,
+            PlatformInput::MousePressure(event) => event.position = event.position / zoom,
+            PlatformInput::MouseMove(event) => event.position = event.position / zoom,
+            PlatformInput::MouseExited(event) => event.position = event.position / zoom,
+            PlatformInput::Scroll(event) => {
+                event.position = event.position / zoom;
+                if let ScrollDelta::Pixels(delta) = &mut event.delta {
+                    *delta = *delta / zoom;
+                }
+            }
+            PlatformInput::Pinch(event) => event.position = event.position / zoom,
+            PlatformInput::LongPress(event) => event.position = event.position / zoom,
+            PlatformInput::TouchDrag(event) => {
+                event.start_position = event.start_position / zoom;
+                event.position = event.position / zoom;
+            }
+            PlatformInput::BackGesture(event) => {
+                event.start_position = event.start_position / zoom;
+            }
+            PlatformInput::FileDrop(event) => match event {
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position } => *position = *position / zoom,
+                FileDropEvent::Exited | FileDropEvent::Ended => {}
+            },
+            PlatformInput::Touch(event) => {
+                event.position = event.position / zoom;
+                event.predicted_position = event.predicted_position.map(|at| at / zoom);
+            }
+        }
+        self
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

@@ -677,6 +677,47 @@ pub trait PlatformDisplay: Debug {
     }
 }
 
+/// A display with its lengths in the points of an app drawn `zoom` times as big.
+#[derive(Debug)]
+struct ZoomedDisplay {
+    display: Rc<dyn PlatformDisplay>,
+    zoom: f32,
+}
+
+pub(crate) fn zoomed_display(
+    display: Rc<dyn PlatformDisplay>,
+    zoom: f32,
+) -> Rc<dyn PlatformDisplay> {
+    if zoom == 1.0 {
+        return display;
+    }
+    Rc::new(ZoomedDisplay { display, zoom })
+}
+
+impl PlatformDisplay for ZoomedDisplay {
+    fn id(&self) -> DisplayId {
+        self.display.id()
+    }
+
+    fn uuid(&self) -> Result<Uuid> {
+        self.display.uuid()
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.display.bounds().map(|length| length / self.zoom)
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        self.display.refresh_interval()
+    }
+
+    fn visible_bounds(&self) -> Bounds<Pixels> {
+        self.display
+            .visible_bounds()
+            .map(|length| length / self.zoom)
+    }
+}
+
 /// A notification posted to the operating system's notification center,
 /// rather than rendered as in-app UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2234,7 +2275,10 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let bounds = self.handler.bounds_for_range(range_utf16, window, cx)?;
+                Some(bounds.map(|length| length * window.zoom()))
+            })
             .ok()
             .flatten()
     }
@@ -2242,8 +2286,12 @@ impl PlatformInputHandler {
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
+                let zoom = window.zoom();
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|bounds| bounds.map(|length| length * zoom))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2295,8 +2343,10 @@ impl PlatformInputHandler {
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
+        let zoom = window.zoom();
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            let bounds = self.handler.bounds_for_range(range, window, cx)?;
+            Some(bounds.map(|length| length * zoom))
         })
     }
 
@@ -2311,7 +2361,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = point / window.zoom();
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -2329,7 +2382,10 @@ impl PlatformInputHandler {
     /// See [`InputHandler::element_bounds`].
     pub fn element_bounds(&mut self) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.element_bounds(window, cx))
+            .update(|window, cx| {
+                let bounds = self.handler.element_bounds(window, cx)?;
+                Some(bounds.map(|length| length * window.zoom()))
+            })
             .ok()
             .flatten()
     }
@@ -2865,6 +2921,17 @@ pub enum WindowBounds {
     /// Indicates that the window should open in fullscreen mode.
     /// The bounds provided here represent the restore size of the window.
     Fullscreen(Bounds<Pixels>),
+}
+
+impl WindowBounds {
+    pub(crate) fn in_zoomed_points(self, zoom: f32) -> Self {
+        let zoomed = |bounds: Bounds<Pixels>| bounds.map(|length| length / zoom);
+        match self {
+            WindowBounds::Windowed(bounds) => WindowBounds::Windowed(zoomed(bounds)),
+            WindowBounds::Maximized(bounds) => WindowBounds::Maximized(zoomed(bounds)),
+            WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(zoomed(bounds)),
+        }
+    }
 }
 
 impl Default for WindowBounds {
