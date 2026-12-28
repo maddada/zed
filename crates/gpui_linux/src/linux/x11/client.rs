@@ -6,7 +6,7 @@ use calloop::{
 };
 use collections::HashMap;
 use core::str;
-use gpui::{Capslock, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardReadError, GraphicalEnvironment, Task};
 use gpui_util::ResultExt as _;
 use http_client::Url;
 use log::Level;
@@ -318,7 +318,6 @@ pub struct X11ClientState {
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
-    pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
 }
 
@@ -646,7 +645,6 @@ impl X11Connection {
                 touch: X11TouchState::default(),
 
                 clipboard,
-                clipboard_item: None,
                 xdnd_state: Xdnd::default(),
             })
         })));
@@ -2356,7 +2354,7 @@ impl X11Client {
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        let mut state = self.0.borrow_mut();
+        let state = self.0.borrow();
         state
             .clipboard
             .set_item(
@@ -2366,11 +2364,10 @@ impl X11Client {
             )
             .context("X11: Failed to write to clipboard (clipboard)")
             .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
+        let state = self.0.borrow();
         state
             .clipboard
             .get_any(clipboard::ClipboardKind::Primary)
@@ -2378,21 +2375,41 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    pub(crate) fn read_from_primary_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let state = self.0.borrow();
+        let reader = state.clipboard.reader();
+        let background = state.common.borrow().background_executor.clone();
+        background.spawn(async move {
+            Ok(reader
+                .get_any(clipboard::ClipboardKind::Primary)
+                .context("X11: Failed to read from clipboard (primary)")
+                .log_with_level(log::Level::Debug))
+        })
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        // if the last copy was from this app, return our cached item
-        // which has metadata attached.
-        if state
-            .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
-        {
-            return state.clipboard_item.clone();
-        }
+        let state = self.0.borrow();
         state
             .clipboard
             .get_any(clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
+    }
+
+    pub(crate) fn read_from_clipboard_async(
+        &self,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let state = self.0.borrow();
+        let reader = state.clipboard.reader();
+        let background = state.common.borrow().background_executor.clone();
+        background.spawn(async move {
+            Ok(reader
+                .get_any(clipboard::ClipboardKind::Clipboard)
+                .context("X11: Failed to read from clipboard (clipboard)")
+                .log_with_level(log::Level::Debug))
+        })
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
