@@ -183,7 +183,6 @@ impl DirectManipulationEventHandler {
         let modifiers = current_modifiers();
         let lifted = self.lifted.take();
         match self.gesture_kind.get() {
-            GestureKind::Scroll if lifted => {}
             GestureKind::Scroll => {
                 self.pending_events
                     .borrow_mut()
@@ -191,7 +190,13 @@ impl DirectManipulationEventHandler {
                         position,
                         delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
                         modifiers,
-                        touch_phase: TouchPhase::Ended,
+                        // Ghostex: one that coasted ended when the fingers left. That it is at rest
+                        // now is said by a `Moved` of nothing, which no coasting sends.
+                        touch_phase: if lifted {
+                            TouchPhase::Moved
+                        } else {
+                            TouchPhase::Ended
+                        },
                         source: ScrollSource::Pointer,
                     }));
             }
@@ -234,8 +239,9 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         crate::fast::frame_schedule::FrameRequest::request(&self.fast_frame_request);
 
         // Ghostex: a scroll ends when the fingers leave, as on macOS and Wayland, and its coasting
-        // follows as `Moved`. The end used to come after the coasting, so whatever settles when a
-        // swipe ends (the panes of Ghostex Flow) stood between two places for that long.
+        // follows as `Moved`, with one of nothing when it is at rest. The end used to come after the
+        // coasting, so whatever settles when a swipe ends (the panes of Ghostex Flow) stood between
+        // two places for that long.
         if current == DIRECTMANIPULATION_INERTIA
             && previous == DIRECTMANIPULATION_RUNNING
             && self.gesture_kind.get() == GestureKind::Scroll
