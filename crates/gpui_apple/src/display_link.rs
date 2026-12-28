@@ -1,3 +1,4 @@
+use crate::metal_renderer::DrawOutcome;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -108,17 +109,6 @@ impl DisplayLink {
         link
     }
 
-    /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
-    /// callback and paused state. Does nothing once invalidated.
-    pub fn recreate(&mut self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
-        if self.is_invalidated() {
-            return;
-        }
-        let paused = self.is_paused();
-        self.link.invalidate();
-        self.link = Self::attach(&self.target, paused, create);
-    }
-
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
     #[cfg(target_os = "ios")]
     pub fn for_main_display(main_thread: MainThreadMarker, callback: impl Fn() + 'static) -> Self {
@@ -177,6 +167,8 @@ struct FrameDemand {
     /// Whether the next tick passes without a frame.
     held: Cell<bool>,
     last_held: Cell<Option<Instant>>,
+    /// Whether the last frame never reached the screen.
+    lost: Cell<bool>,
 }
 
 impl FrameDemand {
@@ -262,9 +254,28 @@ impl DisplayLinkFrames {
     }
 
     /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
-    /// frame demand and paused state.
+    /// frame demand and paused state. Does nothing once invalidated.
     pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
-        self.link.borrow_mut().recreate(create);
+        let target = {
+            let current = self.link.borrow();
+            if current.is_invalidated() {
+                return;
+            }
+            current.target.clone()
+        };
+        // AppKit may call back into the window while it creates the link, and
+        // that can wake, stop or invalidate this one, so it isn't borrowed here.
+        let link = DisplayLink::attach(&target, true, create);
+        let old = {
+            let mut current = self.link.borrow_mut();
+            if current.is_invalidated() {
+                link.invalidate();
+                return;
+            }
+            link.setPaused(current.is_paused());
+            std::mem::replace(&mut current.link, link)
+        };
+        old.invalidate();
     }
 
     pub fn wake(&self) {
@@ -285,9 +296,20 @@ impl DisplayLinkFrames {
         self.demand.presented.set(true);
     }
 
-    /// Notes how long the frame just presented waited for its drawable.
-    pub fn waited(&self, wait: Duration) {
-        self.demand.hold_after_wait(wait, Instant::now());
+    /// Notes how the frame just drawn went. A lost one is presented again with
+    /// the next tick, or the old picture would stay until something changes.
+    pub fn drawn(&self, outcome: DrawOutcome) {
+        if outcome.lost {
+            self.demand.lost.set(true);
+            self.wake();
+        } else {
+            self.demand.hold_after_wait(outcome.waited, Instant::now());
+        }
+    }
+
+    /// Whether this tick has to present even if nothing changed.
+    pub fn take_lost(&self) -> bool {
+        self.demand.lost.take()
     }
 
     /// Whether this tick passes without a frame.
