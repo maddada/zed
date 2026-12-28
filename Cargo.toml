@@ -656,20 +656,16 @@ idna = "1.0"
 ignore = "0.4.22"
 # image's default features minus "avif", which only adds an encoder (rav1e);
 # decoding AVIF would additionally need the non-default "avif-native" feature.
+# Ghostex also leaves out dds, exr, ff, hdr, qoi and tga: rarely used pictures that cost over 1 MB installed.
+# pnm stays because the Linux clipboard hands pictures over in it. Keep Img::extensions() in step.
 image = { version = "0.25.1", default-features = false, features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
     "pnm",
-    "qoi",
     "rayon",
-    "tga",
     "tiff",
     "webp",
 ] }
@@ -873,7 +869,7 @@ reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc76
     "socks",
     "stream",
 ], package = "zed-reqwest", version = "0.12.15-zed" }
-resvg = { version = "0.46.0", default-features = false, features = [
+resvg = { version = "0.50.0", default-features = false, features = [
     "text",
     "system-fonts",
     "memmap-fonts",
@@ -976,7 +972,7 @@ unicode-width = "0.2"
 unindent = "0.2.0"
 url = "2.2"
 urlencoding = "2.1.2"
-usvg = { version = "0.46.0", default-features = false }
+usvg = { version = "0.50.0", default-features = false }
 uuid = { version = "1.1", features = ["serde"] }
 vte = { version = "0.15.0", features = ["ansi"] }
 walkdir = "2.5"
