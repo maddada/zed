@@ -1,6 +1,8 @@
 //! Taking a picture of a view off the frame on screen.
 
 use super::{PaintedGroup, holds, record::opposite, scene::moved_scene};
+#[cfg(not(target_os = "macos"))]
+use crate::Pixels;
 use crate::{
     AnyView, Window,
     fast::{retained::PaintStatus, splice::view_entity},
@@ -24,6 +26,30 @@ impl Window {
     /// view would drop, and the view has them back when it is drawn next. This can be called at
     /// any time, also between frames.
     pub fn capture_view(&mut self, id: u64, view: &AnyView) -> Option<PaintedGroup> {
+        self.capture(id, view, false)
+    }
+
+    /// The same for a view that may be cut off, with how wide a strip of it is missing in the
+    /// picture where most of it is: what does not show is not there.
+    #[cfg(not(target_os = "macos"))]
+    pub fn capture_shown(&mut self, id: u64, view: &AnyView) -> Option<(PaintedGroup, Pixels)> {
+        let entity = view.entity_id();
+        let records = &self.rendered_frame.retained.records;
+        let missing = records.iter().find_map(|record| {
+            let context = &record.context;
+            let (shown, whole) = (&context.content_mask.bounds, &context.bounds);
+            (view_entity(&record.id) == Some(entity)).then(|| {
+                (shown.left() - whole.left())
+                    .max(shown.top() - whole.top())
+                    .max(whole.right() - shown.right())
+                    .max(whole.bottom() - shown.bottom())
+                    .max(Pixels::ZERO)
+            })
+        })?;
+        Some((self.capture(id, view, true)?, missing))
+    }
+
+    fn capture(&mut self, id: u64, view: &AnyView, cut_off: bool) -> Option<PaintedGroup> {
         let entity = view.entity_id();
         let frame = &self.rendered_frame;
         let record = frame.retained.records.iter().find(|record| {
@@ -31,7 +57,8 @@ impl Window {
                 && matches!(record.paint, PaintStatus::Painted { .. })
         })?;
         let context = &record.context;
-        if context.opacity != 1. || !holds(&context.content_mask.bounds, &context.bounds) {
+        let whole = holds(&context.content_mask.bounds, &context.bounds);
+        if context.opacity != 1. || !(whole || cut_off) {
             return None;
         }
 

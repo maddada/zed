@@ -15,7 +15,8 @@
 //!
 //! On macOS the renderer makes the texture when a frame shows the group (`Window::paint_group`),
 //! and `pictured` is the element that draws a view so that it can be captured whole, and stands in
-//! for it while its picture shows. On Windows and Linux `Window::draw_group` makes the texture.
+//! for it while its picture shows. On Windows and Linux `Window::draw_group` makes the texture,
+//! and `Window::capture_shown` captures a view that is cut off as far as it shows.
 
 mod live;
 #[cfg(not(target_os = "macos"))]
