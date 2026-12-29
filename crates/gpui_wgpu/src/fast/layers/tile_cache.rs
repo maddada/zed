@@ -366,62 +366,7 @@ impl TileCache {
         {
             return;
         }
-        let device = target.device;
-        let globals_size = size_of::<GlobalParams>() as u64;
-        let alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
-        let path_offset = globals_size.next_multiple_of(alignment);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tile_globals_buffer"),
-            size: path_offset + globals_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let globals = GlobalParams {
-            viewport_size: [tile_size as f32, tile_size as f32],
-            premultiplied_alpha: target.premultiplied_alpha as u32,
-            pad: 0,
-        };
-        let path_globals = GlobalParams {
-            premultiplied_alpha: 0,
-            ..globals
-        };
-        target
-            .queue
-            .write_buffer(&buffer, 0, bytemuck::bytes_of(&globals));
-        target
-            .queue
-            .write_buffer(&buffer, path_offset, bytemuck::bytes_of(&path_globals));
-        // The gamma parameters are the frame's own.
-        let bind_group = |label: &str, offset: u64| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &target.bind_group_layouts.globals,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &buffer,
-                            offset,
-                            size: NonZeroU64::new(globals_size),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: target.globals_buffer,
-                            offset: target.gamma_offset,
-                            size: NonZeroU64::new(target.gamma_size),
-                        }),
-                    },
-                ],
-            })
-        };
-        let tile_globals = TileGlobals {
-            premultiplied_alpha: target.premultiplied_alpha,
-            globals: bind_group("tile_globals_bind_group", 0),
-            path_globals: bind_group("tile_path_globals_bind_group", path_offset),
-            _buffer: buffer,
-        };
+        let tile_globals = create_globals(target, [tile_size; 2]);
         self.globals.insert(tile_size, tile_globals);
     }
 
@@ -456,6 +401,66 @@ impl TileCache {
                 msaa,
             },
         );
+    }
+}
+
+/// The globals of a target of `size`, whose gamma parameters are the frame's own.
+pub(crate) fn create_globals(target: &FrameTarget, size: [u32; 2]) -> TileGlobals {
+    let device = target.device;
+    let globals_size = size_of::<GlobalParams>() as u64;
+    let alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
+    let path_offset = globals_size.next_multiple_of(alignment);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tile_globals_buffer"),
+        size: path_offset + globals_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let globals = GlobalParams {
+        viewport_size: size.map(|side| side as f32),
+        premultiplied_alpha: target.premultiplied_alpha as u32,
+        pad: 0,
+    };
+    let path_globals = GlobalParams {
+        premultiplied_alpha: 0,
+        ..globals
+    };
+    target
+        .queue
+        .write_buffer(&buffer, 0, bytemuck::bytes_of(&globals));
+    target
+        .queue
+        .write_buffer(&buffer, path_offset, bytemuck::bytes_of(&path_globals));
+    // The gamma parameters are the frame's own.
+    let bind_group = |label: &str, offset: u64| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &target.bind_group_layouts.globals,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset,
+                        size: NonZeroU64::new(globals_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: target.globals_buffer,
+                        offset: target.gamma_offset,
+                        size: NonZeroU64::new(target.gamma_size),
+                    }),
+                },
+            ],
+        })
+    };
+    TileGlobals {
+        premultiplied_alpha: target.premultiplied_alpha,
+        globals: bind_group("tile_globals_bind_group", 0),
+        path_globals: bind_group("tile_path_globals_bind_group", path_offset),
+        _buffer: buffer,
     }
 }
 

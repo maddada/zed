@@ -43,6 +43,7 @@ use crate::directx_renderer::{
     create_path_intermediate_msaa_texture_and_view, create_path_intermediate_texture,
 };
 use crate::fast::frame::{FrameState, PathTargets, Target, draw_scene, upload};
+use crate::fast::group_textures::draw_texture;
 use crate::fast::layers::TileCache;
 use crate::fast::layers::raster::{clear_color, rasterize};
 use crate::fast::layers::tile_cache::create_globals;
@@ -133,6 +134,32 @@ fn a_rasterized_tile_equals_the_same_content_drawn_directly() {
     let content = content(&harness, (0., 0.), no_mask().bounds);
     let assembled = rasterize_and_assemble(&mut harness, content, &tiles);
     assert_same_pixels(&assembled, &direct, 1024);
+}
+
+#[test]
+fn a_group_texture_equals_the_same_content_drawn_directly() {
+    let Some(mut harness) = Harness::new() else {
+        eprintln!("skipped: no Direct3D 11 device");
+        return;
+    };
+    let size = device_size(1024, 1024);
+    let content = content(&harness, (0., 0.), no_mask().bounds);
+    let direct = harness.render(&content, size, background());
+    let target = Target {
+        device: &harness.device,
+        device_context: &harness.context,
+        atlas: &harness.atlas,
+        globals: &harness.globals,
+        paths: None,
+    };
+    let (pipelines, frame) = (&mut harness.pipelines, &mut harness.frame);
+    let (texture, _, levels) =
+        draw_texture(&target, pipelines, frame, &content, size, background()).expect("drawn");
+    assert_eq!(levels, 6);
+    let grouped = read_back(&harness.device, &harness.context, &texture).expect("read back");
+    assert_same_pixels(&grouped, &direct, 1024);
+    // The next frame is drawn as if there had been no group.
+    assert_same_pixels(&harness.render(&content, size, background()), &direct, 1024);
 }
 
 #[test]

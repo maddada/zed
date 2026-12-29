@@ -45,7 +45,6 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
-#[cfg(target_os = "macos")]
 mod painted_group;
 mod path_builder;
 mod platform;
@@ -153,7 +152,6 @@ pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
-#[cfg(target_os = "macos")]
 pub use painted_group::*;
 pub use path_builder::*;
 pub use platform::*;

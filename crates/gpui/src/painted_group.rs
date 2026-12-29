@@ -13,20 +13,30 @@
 //! - [`Window::record_element`] lays out, prepaints and paints an element for it alone. For
 //!   content that is not on screen, or changed since.
 //!
-//! [`pictured`] is the element that draws a view so that it can be captured whole, and stands in
-//! for it while its picture shows.
+//! On macOS the renderer makes the texture when a frame shows the group (`Window::paint_group`),
+//! and `pictured` is the element that draws a view so that it can be captured whole, and stands in
+//! for it while its picture shows. On Windows and Linux `Window::draw_group` makes the texture.
 
 mod live;
+#[cfg(not(target_os = "macos"))]
+mod picture;
+#[cfg(target_os = "macos")]
+mod pictured;
 mod record;
 mod scene;
 pub(crate) mod states;
 
-pub use live::*;
+#[cfg(not(target_os = "macos"))]
+pub use picture::*;
+#[cfg(target_os = "macos")]
+pub use pictured::*;
 
 use crate::{
-    App, Bounds, ContentMask, Corners, PaintEffect, Pixels, Point, ScaledPixels, Scene,
-    ShaderEffect, Size, Window, fast::retained::PaintStatus,
+    App, Bounds, ContentMask, Pixels, Point, ScaledPixels, Scene, Size, Window,
+    fast::retained::PaintStatus,
 };
+#[cfg(target_os = "macos")]
+use crate::{Corners, PaintEffect, ShaderEffect};
 use std::{mem, rc::Rc, sync::Arc};
 
 /// A picture of something painted. Cheap to clone.
@@ -37,6 +47,7 @@ use std::{mem, rc::Rc, sync::Arc};
 /// keeps their element states while it is held: see [`Window::capture_view`].
 #[derive(Clone)]
 pub struct PaintedGroup {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     id: u64,
     size: Size<Pixels>,
     /// The size of its content.
@@ -52,10 +63,11 @@ impl PaintedGroup {
     }
 }
 
-/// What Metal allows for the side of a texture.
+/// What Metal and Direct3D 11 allow for the side of a texture.
 const MAX_SIDE: f32 = 16_384.;
 
 /// Where and how [`Window::paint_group`] shows a group.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPlacement {
     /// The group's top left corner. Rounded to device pixels at a scale of 1, so text keeps the
@@ -72,6 +84,7 @@ pub struct GroupPlacement {
 }
 
 /// A [`GroupPlacement`] in device pixels, for the renderer.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 #[allow(missing_docs)]
 pub struct PaintedGroupPlacement {
@@ -168,6 +181,7 @@ impl Window {
     /// group's own under them, because they are blended with each other first. Paint an opaque
     /// background into the group to have them exact. Images drawn at another size than their own
     /// can be 1 in 255 off, as they are when they move by a fraction of their pixels.
+    #[cfg(target_os = "macos")]
     pub fn paint_group(&mut self, group: &PaintedGroup, at: GroupPlacement) {
         let factor = self.scale_factor();
         let origin = if at.scale == 1. {
