@@ -2266,7 +2266,7 @@ impl X11Client {
                 xproto::PropMode::REPLACE,
                 x_window,
                 state.atoms.XdndAware,
-                state.atoms.XA_ATOM,
+                xproto::AtomEnum::ATOM,
                 &[5],
             ),
         )
