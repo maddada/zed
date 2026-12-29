@@ -3242,7 +3242,12 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor() * self.zoom;
+        let scale_factor = self.platform_window.scale_factor() * self.zoom;
+        if scale_factor != self.scale_factor {
+            // The same regions are other pixels at another scale, such as on another display.
+            self.applied_frosted_regions = None;
+        }
+        self.scale_factor = scale_factor;
         self.viewport_size = self.platform_window.content_size() / self.zoom;
         self.mouse_position = self.platform_window.mouse_position() / self.zoom;
 
@@ -4524,8 +4529,10 @@ impl Window {
             && self.applied_frosted_regions.as_ref() != Some(&self.frosted_regions)
         {
             self.applied_frosted_regions = Some(self.frosted_regions.clone());
-            self.platform_window
-                .set_background_blur_region(self.frosted_regions.clone());
+            // Through the window's own setter, which turns the app's points into the display's: the
+            // platform clips the window to these, so without the zoom a tooltip was cut off at its
+            // right and bottom.
+            self.set_background_blur_region(self.frosted_regions.clone());
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
