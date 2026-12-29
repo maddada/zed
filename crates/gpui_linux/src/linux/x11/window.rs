@@ -37,7 +37,6 @@ use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
-        XA_ATOM,
         XdndAware,
         XdndStatus,
         XdndEnter,
