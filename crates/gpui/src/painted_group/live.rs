@@ -5,7 +5,10 @@ use super::{PaintedGroup, holds, record::opposite, scene::moved_scene};
 use crate::Pixels;
 use crate::{
     AnyView, Window,
-    fast::{retained::PaintStatus, splice::view_entity},
+    fast::{
+        retained::{PaintStatus, RetainedSubtree},
+        splice::view_entity,
+    },
 };
 
 impl Window {
@@ -33,29 +36,28 @@ impl Window {
     /// picture where most of it is: what does not show is not there.
     #[cfg(not(target_os = "macos"))]
     pub fn capture_shown(&mut self, id: u64, view: &AnyView) -> Option<(PaintedGroup, Pixels)> {
-        let entity = view.entity_id();
-        let records = &self.rendered_frame.retained.records;
-        let missing = records.iter().find_map(|record| {
-            let context = &record.context;
-            let (shown, whole) = (&context.content_mask.bounds, &context.bounds);
-            (view_entity(&record.id) == Some(entity)).then(|| {
-                (shown.left() - whole.left())
-                    .max(shown.top() - whole.top())
-                    .max(whole.right() - shown.right())
-                    .max(whole.bottom() - shown.bottom())
-                    .max(Pixels::ZERO)
-            })
-        })?;
+        let context = &self.painted_record(view)?.context;
+        let (shown, whole) = (&context.content_mask.bounds, &context.bounds);
+        let missing = (shown.left() - whole.left())
+            .max(shown.top() - whole.top())
+            .max(whole.right() - shown.right())
+            .max(whole.bottom() - shown.bottom())
+            .max(Pixels::ZERO);
         Some((self.capture(id, view, true)?, missing))
     }
 
-    fn capture(&mut self, id: u64, view: &AnyView, cut_off: bool) -> Option<PaintedGroup> {
+    /// What the last frame kept of `view`, if it painted it.
+    fn painted_record(&self, view: &AnyView) -> Option<&RetainedSubtree> {
         let entity = view.entity_id();
-        let frame = &self.rendered_frame;
-        let record = frame.retained.records.iter().find(|record| {
+        self.rendered_frame.retained.records.iter().find(|record| {
             view_entity(&record.id) == Some(entity)
                 && matches!(record.paint, PaintStatus::Painted { .. })
-        })?;
+        })
+    }
+
+    fn capture(&mut self, id: u64, view: &AnyView, cut_off: bool) -> Option<PaintedGroup> {
+        let frame = &self.rendered_frame;
+        let record = self.painted_record(view)?;
         let context = &record.context;
         let whole = holds(&context.content_mask.bounds, &context.bounds);
         if context.opacity != 1. || !(whole || cut_off) {
