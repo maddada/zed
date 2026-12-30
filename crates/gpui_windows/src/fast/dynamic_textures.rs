@@ -314,6 +314,42 @@ impl DirectXDynamicTexture {
         })
     }
 
+    /// Takes over a BGRA texture of `size` that was made on `device`.
+    pub(crate) fn adopt(
+        device: &ID3D11Device,
+        size: Size<DevicePixels>,
+        texture: ID3D11Texture2D,
+        view: Option<ID3D11ShaderResourceView>,
+    ) -> Result<Self> {
+        let handle = DynamicTexture::new_gpu(size)?;
+        let entry = Entry {
+            device: device_key(device),
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            texture,
+            view: [view],
+        };
+        STORE.lock().textures.insert(handle.id(), entry);
+        Ok(Self {
+            texture: handle,
+            size,
+            device: device_key(device),
+        })
+    }
+
+    pub(crate) fn handle(&self) -> DynamicTexture {
+        self.texture
+    }
+
+    /// GPUI's device and the texture on it, while both are still there.
+    pub(crate) fn on_device(&self) -> Result<(ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D)> {
+        let store = STORE.lock();
+        let (device, context) = store.current()?;
+        let entry = store
+            .current_entry(self.texture.id())
+            .context("the dynamic texture belongs to another device")?;
+        Ok((device.clone(), context.clone(), entry.texture.clone()))
+    }
+
     pub fn size(&self) -> Size<DevicePixels> {
         self.size
     }
@@ -446,7 +482,8 @@ impl DirectXDynamicTexture {
         let row = width as usize * 4;
         let mut pixels = Vec::with_capacity(row * height as usize);
         unsafe {
-            context.CopyResource(&staging, &entry.texture);
+            // Not the smaller levels of itself that a group's texture has.
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &entry.texture, 0, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for y in 0..height as usize {

@@ -68,6 +68,8 @@ pub(crate) struct FrameState {
     /// tiles of the same size.
     small_path_targets: TileCache,
     pub(crate) clip_sets: crate::fast::rounded_clip::ClipSetCache,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) halving: Option<crate::fast::group_textures::Halving>,
     vertices: Vec<PathRasterizationVertex>,
     sprites: Vec<PathSprite>,
     path_batches: Vec<PathBatch>,

@@ -19,6 +19,8 @@ pub(crate) mod dynamic_textures;
 pub(crate) mod external_texture;
 pub(crate) mod frame;
 pub(crate) mod globals;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) mod group_textures;
 pub(crate) mod layers;
 pub(crate) mod pass_state;
 pub(crate) mod rounded_clip;

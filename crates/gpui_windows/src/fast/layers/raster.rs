@@ -120,7 +120,7 @@ pub(crate) fn rasterize(
 
 /// Unbinds the textures of both stages, which may be tiles composited by the
 /// previous frame and about to be drawn into.
-fn unbind_textures(target: &Target<'_>, frame: &mut FrameState) {
+pub(crate) fn unbind_textures(target: &Target<'_>, frame: &mut FrameState) {
     let none: [Option<ID3D11ShaderResourceView>; 1] = [None];
     unsafe {
         target.device_context.VSSetShaderResources(0, Some(&none));

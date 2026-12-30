@@ -1347,6 +1347,17 @@ impl PlatformWindow for WindowsWindow {
         crate::fast::frame_schedule::schedule_frame(self);
     }
 
+    fn draw_group(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        background: Rgba,
+    ) -> Result<Rc<dyn GroupTexture>> {
+        let mut renderer = self.state.renderer.try_borrow_mut()?;
+        let texture = crate::fast::group_textures::draw(&mut renderer, scene, size, background)?;
+        Ok(Rc::new(texture))
+    }
+
     fn draw_composed(&self, scene: ComposedScene<'_>) {
         crate::fast::composition::draw_composed(self, scene);
         crate::fast::frame_schedule::schedule_frame(self);

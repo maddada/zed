@@ -36,9 +36,9 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    FrameRequestSource, GpuSpecs, GroupTexture, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Rgba, Scene, Size, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -2079,6 +2079,18 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+    }
+
+    fn draw_group(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        background: Rgba,
+    ) -> anyhow::Result<Rc<dyn GroupTexture>> {
+        let mut state = self.0.state.try_borrow_mut()?;
+        let renderer = state.renderer.as_mut();
+        let renderer = renderer.ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?;
+        Ok(Rc::new(renderer.draw_group(scene, size, background)?))
     }
 
     fn draw(&self, scene: &Scene) {

@@ -406,7 +406,7 @@ impl WgpuRenderer {
         }
     }
 
-    fn core_mut(&mut self) -> Option<&mut WgpuRendererCore> {
+    pub(crate) fn core_mut(&mut self) -> Option<&mut WgpuRendererCore> {
         match &mut self.state {
             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
             RendererState::Released => None,
@@ -1529,6 +1529,8 @@ impl WgpuRendererCore {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            // Only the pictures of groups have smaller levels (`fast::group_textures`).
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;

@@ -31,7 +31,7 @@ use std::{
 use crate::fast::layers::scene::LAYER_TILE_TEXTURE_BASE;
 use crate::{
     AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, Pixels, PolychromeSprite,
-    TileId, Window, point,
+    ScaledPixels, TileId, Window, point,
 };
 
 /// Bytes per pixel of a dynamic texture: BGRA8, matching the scene's
@@ -92,6 +92,10 @@ impl DynamicTexture {
     /// This is not a GPU resource or an ownership token.
     pub fn id(&self) -> DynamicTextureId {
         self.id
+    }
+
+    pub(crate) fn size(&self) -> crate::Size<DevicePixels> {
+        self.size
     }
 
     /// Registers the size and version of a GPU-written texture.
@@ -347,6 +351,18 @@ pub(crate) fn paint(
     texture: DynamicTexture,
     corner_radii: crate::Corners<Pixels>,
 ) -> Result<()> {
+    let bounds = window.snap_bounds(bounds);
+    let corner_radii = corner_radii.scale(window.scale_factor());
+    paint_scaled(window, bounds, texture, corner_radii)
+}
+
+/// [`paint`] at a place in device pixels, which may lie between them.
+pub(crate) fn paint_scaled(
+    window: &mut Window,
+    bounds: Bounds<ScaledPixels>,
+    texture: DynamicTexture,
+    corner_radii: crate::Corners<ScaledPixels>,
+) -> Result<()> {
     window.invalidator.debug_assert_paint();
 
     let texture_size = live_size(texture.id)?;
@@ -369,9 +385,9 @@ pub(crate) fn paint(
         order: 0,
         pad: painted_version(texture.id),
         grayscale: false.into(),
-        bounds: window.snap_bounds(bounds),
+        bounds,
         content_mask: window.snapped_content_mask(),
-        corner_radii: corner_radii.scale(window.scale_factor()),
+        corner_radii,
         tile,
         opacity: window.element_opacity(),
     });
