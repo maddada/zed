@@ -68,14 +68,45 @@ struct PathSlot {
 }
 
 #[derive(Clone)]
-struct PathImage {
+pub(crate) struct PathImage {
     intermediate: ID3D11Texture2D,
     view: Option<ID3D11ShaderResourceView>,
     msaa: ID3D11Texture2D,
     msaa_target: Option<ID3D11RenderTargetView>,
 }
 
+impl PathImage {
+    /// To draw paths into `render_target_view` through these textures.
+    pub(crate) fn targets<'a>(
+        &'a self,
+        render_target_view: &'a Option<ID3D11RenderTargetView>,
+    ) -> PathTargets<'a> {
+        PathTargets {
+            render_target_view,
+            intermediate_texture: &self.intermediate,
+            intermediate_srv: &self.view,
+            msaa_texture: &self.msaa,
+            msaa_view: &self.msaa_target,
+        }
+    }
+}
+
 impl Masks {
+    /// The textures paths are drawn through into a target of `size` that has none of its own.
+    pub(crate) fn path_image(
+        &mut self,
+        device: &ID3D11Device,
+        size: (u32, u32),
+    ) -> Result<PathImage> {
+        self.for_device(device);
+        self.paths(device, size)
+    }
+
+    /// Frees those textures.
+    pub(crate) fn drop_path_images(&mut self) {
+        self.paths.clear();
+    }
+
     fn for_device(&mut self, device: &ID3D11Device) {
         if self.device.as_ref() != Some(device) {
             *self = Self {
@@ -243,13 +274,7 @@ pub(crate) fn draw_group(
         let parent_view = Some(render_target);
         let paths = target.paths.unwrap_or_else(|| {
             let image = fallback.as_ref().unwrap();
-            PathTargets {
-                render_target_view: &parent_view,
-                intermediate_texture: &image.intermediate,
-                intermediate_srv: &image.view,
-                msaa_texture: &image.msaa,
-                msaa_view: &image.msaa_target,
-            }
+            image.targets(&parent_view)
         });
         let content_target = Target {
             device: target.device,
