@@ -330,9 +330,10 @@ fn halve(core: &mut WgpuRendererCore, levels: &[wgpu::TextureView]) {
     resources.queue.submit([encoder.finish()]);
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+    use crate::WgpuHeadlessRenderer;
     use gpui::{
         Bounds, ContentMask, GroupTexture as _, Hsla, Path, PlatformHeadlessRenderer as _, Quad,
         ScaledPixels, hsla, point, px, rgba, size,
