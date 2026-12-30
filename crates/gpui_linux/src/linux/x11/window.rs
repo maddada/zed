@@ -269,14 +269,18 @@ pub struct X11WindowState {
     #[cfg(target_os = "linux")]
     explicit_owner: Option<X11WindowStatePtr>,
     fixed_size: bool,
-    /// The device-pixel frame the app placed a window at whose geometry the app owns, and until when
-    /// a window manager's change to it is undone (`hold_app_frame`).
+    /// The device-pixel frame the app placed a window at whose geometry the app owns, or that such a
+    /// window was moved to since (`keep_moved_frame`), and until when a window manager's change to it
+    /// is undone (`hold_app_frame`).
     #[cfg(target_os = "linux")]
     app_frame: Option<Bounds<i32>>,
     #[cfg(target_os = "linux")]
     app_frame_held_until: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     app_frame_restores: u8,
+    /// Not override-redirect, so the user can move it with the window manager.
+    #[cfg(target_os = "linux")]
+    app_frame_follows: bool,
     /// A window move the app is doing itself because the window manager ignores
     /// `_NET_WM_MOVERESIZE` (`start_client_move`).
     #[cfg(target_os = "linux")]
@@ -992,6 +996,8 @@ impl X11WindowState {
                 #[cfg(target_os = "linux")]
                 app_frame_restores: 0,
                 #[cfg(target_os = "linux")]
+                app_frame_follows: params.kind != WindowKind::PopUp,
+                #[cfg(target_os = "linux")]
                 client_move: None,
                 #[cfg(target_os = "linux")]
                 owned_children: FxHashSet::default(),
@@ -1234,6 +1240,22 @@ impl X11WindowStatePtr {
         move_hyprland_window_to_workspace(&window.address, &workspace, window.focus_history == 0)
     }
 
+    /// Takes where the window is now for the app's frame, once a change to it was not undone.
+    ///
+    /// CDXC:PlatformSupport 2026-12-30 WHY:
+    /// GitHub issue #3243: a Live page opened on the other monitor and moved to Ghostex's with Super+drag was held to the frame it had opened with. Hidden by a click in Ghostex and shown again, which activates it, it went back there: off both monitors, since Hyprland read that frame against the monitor the page was on, and the next time to the other monitor. Ghostex kept each of those as the page's place. So a window the user moved is held where they left it.
+    #[cfg(target_os = "linux")]
+    fn keep_moved_frame(state: &mut X11WindowState) {
+        if state.app_frame_follows && state.app_frame.is_some() {
+            let scale = state.scale_factor;
+            state.app_frame = Some(
+                state
+                    .bounds
+                    .map(|side| (f32::from(side) * scale).round() as i32),
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn set_app_frame_size(&self, width: i32, height: i32) {
         if let Some(frame) = self.state.borrow_mut().app_frame.as_mut() {
@@ -1371,6 +1393,9 @@ fn start_hyprland_move() -> Option<std::sync::mpsc::Sender<()>> {
                 placed = Some(to);
                 lua = move_hyprland_window(&window.address, to, lua);
             }
+            if let Some(to) = placed {
+                count_hyprland_window_where_dropped(&window.address, to);
+            }
             if animation_off {
                 set_hyprland_window_prop(&window.address, "no_anim", "unset");
             }
@@ -1475,25 +1500,73 @@ struct HyprlandClient {
 
 #[cfg(target_os = "linux")]
 impl HyprlandClient {
-    /// The window's workspace as a dispatch names it: its id, or the name of a special or named
-    /// workspace; `None` for a name a dispatch can't carry.
     fn workspace_selector(&self) -> Option<String> {
-        if self.workspace_id > 0 {
-            return Some(self.workspace_id.to_string());
-        }
-        if self.workspace_name.is_empty()
-            || self
-                .workspace_name
-                .contains(|character: char| matches!(character, '"' | '\\' | '\n'))
-        {
-            return None;
-        }
-        Some(if self.workspace_name.starts_with("special:") {
-            self.workspace_name.clone()
-        } else {
-            format!("name:{}", self.workspace_name)
-        })
+        hyprland_workspace_selector(self.workspace_id, &self.workspace_name)
     }
+}
+
+/// A workspace as a dispatch names it: its id, or the name of a special or named workspace; `None`
+/// for a name a dispatch can't carry.
+#[cfg(target_os = "linux")]
+fn hyprland_workspace_selector(id: i64, name: &str) -> Option<String> {
+    if id > 0 {
+        return Some(id.to_string());
+    }
+    if name.is_empty() || name.contains(|character: char| matches!(character, '"' | '\\' | '\n')) {
+        return None;
+    }
+    Some(if name.starts_with("special:") {
+        name.to_string()
+    } else {
+        format!("name:{name}")
+    })
+}
+
+/// Has Hyprland count the window on the monitor it was dropped on, `at` in its logical coordinates.
+///
+/// CDXC:PlatformSupport 2026-12-30 WHY:
+/// GitHub issue #3243: Hyprland's move request leaves a window counted on the monitor it was on; only its own Super+drag counts it anew. A Live page dragged by its top edge to the other monitor was shown there, but its place for the X server was read off the first monitor, past every other one, so Ghostex took it for out of reach and put it in the middle of its main window. The window goes to the workspace that monitor shows, which shifts it, and back to where it was dropped, in one request so neither shows; the mouse stays (`cursor.no_warps`), and the window keeps the keyboard.
+#[cfg(target_os = "linux")]
+fn count_hyprland_window_where_dropped(address: &str, at: (i64, i64)) -> Option<()> {
+    let ask = |request: &str| -> Option<serde_json::Value> {
+        serde_json::from_str(&hyprland_request(request)?).ok()
+    };
+    let (clients, monitors) = (ask("j/clients")?, ask("j/monitors")?);
+    let window = clients
+        .as_array()?
+        .iter()
+        .find(|client| client["address"] == address)?;
+    let middle = (
+        at.0 as f64 + window["size"][0].as_f64()? / 2.0,
+        at.1 as f64 + window["size"][1].as_f64()? / 2.0,
+    );
+    let monitor = monitors.as_array()?.iter().find(|monitor| {
+        let number = |name: &str| monitor[name].as_f64().unwrap_or_default();
+        let turned = monitor["transform"].as_i64().unwrap_or_default() % 2 == 1;
+        let (across, down) = if turned {
+            ("height", "width")
+        } else {
+            ("width", "height")
+        };
+        let holds = |place: f64, start: f64, length: f64| {
+            (start..start + length / number("scale").max(0.1)).contains(&place)
+        };
+        holds(middle.0, number("x"), number(across)) && holds(middle.1, number("y"), number(down))
+    })?;
+    if monitor["id"] == window["monitor"] {
+        return None;
+    }
+    let shown = &monitor["activeWorkspace"];
+    let workspace = hyprland_workspace_selector(shown["id"].as_i64()?, shown["name"].as_str()?)?;
+    let (x, y) = at;
+    let lua = format!(
+        r#"eval local kept = hl.get_config("cursor.no_warps"); hl.config({{ cursor = {{ no_warps = true }} }}); local moved, problem = pcall(function() hl.dispatch(hl.dsp.window.move({{ workspace = "{workspace}", follow = true, window = "address:{address}" }})); hl.dispatch(hl.dsp.window.move({{ x = {x}, y = {y}, window = "address:{address}" }})) end); hl.config({{ cursor = {{ no_warps = kept }} }}); if not moved then error(problem) end"#
+    );
+    if !hyprland_request(&lua).is_some_and(|answer| answer.trim() == "ok") {
+        move_hyprland_window_to_workspace(address, &workspace, true);
+        move_hyprland_window(address, at, true);
+    }
+    Some(())
 }
 
 /// This process's windows as Hyprland lists them; `None` when Hyprland doesn't answer.
@@ -1705,11 +1778,12 @@ impl X11WindowStatePtr {
         }) else {
             return false;
         };
-        // A move in the moments after the window opened is the user's, not one to undo.
-        self.set_app_frame_origin(x, y);
         if hyprland == Some(true) {
+            // Where that is for the X server, on another monitor too, is reported (`set_bounds`).
             return true;
         }
+        // A move in the moments after the window opened is the user's, not one to undo.
+        self.set_app_frame_origin(x, y);
         // Not waited on: a round trip per pointer step held up the next step.
         self.xcb
             .configure_window(self.x_window, &xproto::ConfigureWindowAux::new().x(x).y(y))
@@ -2255,6 +2329,8 @@ impl X11WindowStatePtr {
             } else {
                 state.bounds = bounds;
             }
+            #[cfg(target_os = "linux")]
+            Self::keep_moved_frame(&mut state);
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
