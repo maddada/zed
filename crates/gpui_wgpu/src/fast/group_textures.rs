@@ -171,6 +171,18 @@ impl gpui::GroupTexture for WgpuGroupTexture {
         let texture = context.wrap_external_dynamic_texture(texture)?;
         Ok(Rc::new(WgpuGroupTexture(texture)))
     }
+
+    fn read_back(&self) -> Result<Vec<u8>> {
+        anyhow::ensure!(!self.0.context.device_lost(), "the graphics device is lost");
+        let source = self.source().context("the group's texture was removed")?;
+        let mut pixels = self.0.context.read_texture(&source)?;
+        if source.format() == wgpu::TextureFormat::Rgba8Unorm {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
+    }
 }
 
 impl WgpuGroupTexture {
@@ -400,6 +412,10 @@ mod tests {
         let halved = texture.halved(2).unwrap();
         assert_eq!(halved.halvings_left(), 2);
         assert!(halved.is_current());
+        let pixels = halved.read_back().unwrap();
+        assert_eq!(pixels.len(), 50 * 40 * 4);
+        assert_eq!(pixels[..4], [0, 0, 255, 255], "red, as BGRA");
+        assert_eq!(pixels[30 * 50 * 4 - 4..][..4], [255, 0, 0, 255], "blue");
 
         // The renderer draws its own frames as before.
         let after = renderer.render_scene_to_image(&scene, sides).unwrap();

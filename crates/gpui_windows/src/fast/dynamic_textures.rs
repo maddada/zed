@@ -482,7 +482,8 @@ impl DirectXDynamicTexture {
         let row = width as usize * 4;
         let mut pixels = Vec::with_capacity(row * height as usize);
         unsafe {
-            context.CopyResource(&staging, &entry.texture);
+            // Not the smaller levels of itself that a group's texture has.
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &entry.texture, 0, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for y in 0..height as usize {
