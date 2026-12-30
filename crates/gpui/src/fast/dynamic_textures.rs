@@ -94,6 +94,10 @@ impl DynamicTexture {
         self.id
     }
 
+    pub(crate) fn size(&self) -> crate::Size<DevicePixels> {
+        self.size
+    }
+
     /// Registers the size and version of a GPU-written texture.
     ///
     /// Renderer crates allocate and own its GPU memory on their own context.
