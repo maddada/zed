@@ -269,14 +269,18 @@ pub struct X11WindowState {
     #[cfg(target_os = "linux")]
     explicit_owner: Option<X11WindowStatePtr>,
     fixed_size: bool,
-    /// The device-pixel frame the app placed a window at whose geometry the app owns, and until when
-    /// a window manager's change to it is undone (`hold_app_frame`).
+    /// The device-pixel frame the app placed a window at whose geometry the app owns, or that such a
+    /// window was moved to since (`keep_moved_frame`), and until when a window manager's change to it
+    /// is undone (`hold_app_frame`).
     #[cfg(target_os = "linux")]
     app_frame: Option<Bounds<i32>>,
     #[cfg(target_os = "linux")]
     app_frame_held_until: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     app_frame_restores: u8,
+    /// Not override-redirect, so the user can move it with the window manager.
+    #[cfg(target_os = "linux")]
+    app_frame_follows: bool,
     /// A window move the app is doing itself because the window manager ignores
     /// `_NET_WM_MOVERESIZE` (`start_client_move`).
     #[cfg(target_os = "linux")]
@@ -992,6 +996,8 @@ impl X11WindowState {
                 #[cfg(target_os = "linux")]
                 app_frame_restores: 0,
                 #[cfg(target_os = "linux")]
+                app_frame_follows: params.kind != WindowKind::PopUp,
+                #[cfg(target_os = "linux")]
                 client_move: None,
                 #[cfg(target_os = "linux")]
                 owned_children: FxHashSet::default(),
@@ -1232,6 +1238,22 @@ impl X11WindowStatePtr {
             return false;
         };
         move_hyprland_window_to_workspace(&window.address, &workspace, window.focus_history == 0)
+    }
+
+    /// Takes where the window is now for the app's frame, once a change to it was not undone.
+    ///
+    /// CDXC:PlatformSupport 2026-12-30 WHY:
+    /// GitHub issue #3243: a Live page opened on the other monitor and moved to Ghostex's with Super+drag was held to the frame it had opened with. Hidden by a click in Ghostex and shown again, which activates it, it went back there: off both monitors, since Hyprland read that frame against the monitor the page was on, and the next time to the other monitor. Ghostex kept each of those as the page's place. So a window the user moved is held where they left it.
+    #[cfg(target_os = "linux")]
+    fn keep_moved_frame(state: &mut X11WindowState) {
+        if state.app_frame_follows && state.app_frame.is_some() {
+            let scale = state.scale_factor;
+            state.app_frame = Some(
+                state
+                    .bounds
+                    .map(|side| (f32::from(side) * scale).round() as i32),
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1705,11 +1727,12 @@ impl X11WindowStatePtr {
         }) else {
             return false;
         };
-        // A move in the moments after the window opened is the user's, not one to undo.
-        self.set_app_frame_origin(x, y);
         if hyprland == Some(true) {
+            // Where that is for the X server, on another monitor too, is reported (`set_bounds`).
             return true;
         }
+        // A move in the moments after the window opened is the user's, not one to undo.
+        self.set_app_frame_origin(x, y);
         // Not waited on: a round trip per pointer step held up the next step.
         self.xcb
             .configure_window(self.x_window, &xproto::ConfigureWindowAux::new().x(x).y(y))
@@ -2255,6 +2278,8 @@ impl X11WindowStatePtr {
             } else {
                 state.bounds = bounds;
             }
+            #[cfg(target_os = "linux")]
+            Self::keep_moved_frame(&mut state);
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
