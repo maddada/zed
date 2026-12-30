@@ -156,6 +156,10 @@ impl gpui::GroupTexture for GroupTexture {
         let texture = DirectXDynamicTexture::adopt(&device, size, texture, view)?;
         Ok(Rc::new(GroupTexture { texture, levels }))
     }
+
+    fn read_back(&self) -> Result<Vec<u8>> {
+        self.texture.read_back()
+    }
 }
 
 /// A texture with smaller levels of itself, which can be drawn into and make them if `drawn_into`.

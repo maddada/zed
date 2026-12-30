@@ -21,6 +21,8 @@ pub trait GroupTexture {
     fn halvings_left(&self) -> u32;
     /// A copy without the `halvings` biggest levels.
     fn halved(&self, halvings: u32) -> Result<Rc<dyn GroupTexture>>;
+    /// The biggest level's pixels as BGRA rows without gaps, top row first.
+    fn read_back(&self) -> Result<Vec<u8>>;
 }
 
 /// A picture of a [`PaintedGroup`], opaque. Made by [`Window::draw_group`].
@@ -57,6 +59,18 @@ impl GroupPicture {
             self.halvings += halvings;
         }
         Ok(())
+    }
+
+    /// Gives up the element states of its view. For a picture that is kept while its view is not
+    /// drawn for long: every frame looks for the states held with a picture.
+    pub fn forget_states(&mut self) {
+        self._states = None;
+    }
+
+    /// Its size in device pixels, and its pixels as BGRA rows without gaps, top row first. This
+    /// waits for the graphics device, so do it while nothing moves.
+    pub fn read_back(&self) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        Ok((self.texture.texture().size(), self.texture.read_back()?))
     }
 }
 
