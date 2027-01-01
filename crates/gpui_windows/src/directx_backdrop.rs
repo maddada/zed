@@ -1301,6 +1301,8 @@ fn desktop_wallpaper(monitor: Monitor) -> Option<Wallpaper> {
                 let path = read
                     .ok()
                     .map(|_| String::from_utf16_lossy(&current[..length]))?;
+                // Test only, never merged: the test user may not read the signed-in user's picture.
+                let path = std::env::var("GHOSTEX_TEST_WALLPAPER").unwrap_or(path);
                 return Some((PathBuf::from(path), PictureLayout::Cover, [0, 0, 0]));
             }
         };

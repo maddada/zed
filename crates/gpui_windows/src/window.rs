@@ -2125,6 +2125,13 @@ fn windows_build() -> Option<u32> {
     static BUILD: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
         let mut version = unsafe { std::mem::zeroed() };
         let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+        // Test only, never merged: GHOSTEX_TEST_WINDOWS_10=new draws the glass as on Windows 10, =old
+        // asks for the accent Windows 10 got before.
+        match std::env::var("GHOSTEX_TEST_WINDOWS_10").as_deref() {
+            Ok("new") => return Some(19045),
+            Ok("old") => return Some(22000),
+            _ => {}
+        }
         status.is_ok().then_some(version.dwBuildNumber)
     });
     *BUILD
