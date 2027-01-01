@@ -50,5 +50,6 @@ pub use fast::dynamic_textures::{
     DirectXDynamicTexture, adapter_luid, is_software_adapter, shared_textures_supported,
 };
 pub use platform::WindowsPlatform;
+pub use window::draws_own_glass;
 
 pub(crate) use windows::Win32::Foundation::HWND;
