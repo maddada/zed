@@ -600,15 +600,32 @@ impl WindowsWindow {
 
         // CDXC:PlatformSupport 2026-10-04 WHY:
         // An owned window always stays above its owner, so `WS_EX_TOPMOST` on an owned pop-up only made it float over every other app's windows: Ghostex's menus, tooltips and the chat's scroll-to-bottom pill stayed on screen after Alt+Tab. An owned pop-up now goes behind other apps together with its owner; a pop-up opened with no active window (a capture overlay summoned over another app) has nothing to ride with and stays topmost.
+        // Ghostex: a resizable pop-up that belongs to a window is one a person drags and sizes (a
+        // Live page, the Inbox, Settings), so it has the sizing frame and the maximize style
+        // Windows asks for before it snaps a window, and it is no tool window, which neither Snap
+        // nor FancyZones takes. It stays owned, so it floats above its owner and has no taskbar
+        // button, and FancyZones leaves an owned window where it opened unless the user turned
+        // snapping of child windows on. Menus, tooltips and pickers are never resizable and stay
+        // tool windows.
+        let snaps = params.is_resizable && native_owner_hwnd.is_some();
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            let mut dwexstyle = WS_EX_TOOLWINDOW;
+            let mut dwexstyle = if snaps {
+                WINDOW_EX_STYLE::default()
+            } else {
+                WS_EX_TOOLWINDOW
+            };
             if native_owner_hwnd.is_none() {
                 dwexstyle |= WS_EX_TOPMOST;
             }
             if !params.focus {
                 dwexstyle |= WS_EX_NOACTIVATE;
             }
-            (dwexstyle, WS_POPUP)
+            let dwstyle = if snaps {
+                WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX
+            } else {
+                WS_POPUP
+            };
+            (dwexstyle, dwstyle)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
