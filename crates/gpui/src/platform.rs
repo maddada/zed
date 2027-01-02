@@ -3163,6 +3163,13 @@ pub enum BehindWindowBlur {
     Off,
 }
 
+impl BehindWindowBlur {
+    /// Whether what is behind the window is blurred at all.
+    pub fn blurs(self) -> bool {
+        self != Self::Off
+    }
+}
+
 /// The text rendering mode to use for drawing glyphs.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum TextRenderingMode {

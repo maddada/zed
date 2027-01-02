@@ -62,12 +62,35 @@ impl WindowsWindowInner {
                 return;
             };
             let request = renderer.backdrop().request().clone();
-            if !request.blurred || !request.wallpaper {
+            if !request.shown() {
                 return;
             }
-            renderer.update_backdrop(request, placement_for(self.hwnd))
+            // Ghostex: a stand-in keeps its picture while a window is dragged, so a drag costs
+            // nothing; it is laid out again where the window is dropped (`end_drag`).
+            let placement = placement_for(self.hwnd);
+            if request.is_stand_in()
+                && renderer.backdrop().only_moved_to(placement)
+                && held_still(self.hwnd)
+            {
+                return;
+            }
+            renderer.update_backdrop(request, placement)
         };
         self.track_backdrop(active);
+    }
+
+    /// Ghostex: lays a stand-in out again where a drag ended.
+    fn settle_stand_in(&self) {
+        {
+            let Ok(mut renderer) = self.state.renderer.try_borrow_mut() else {
+                return;
+            };
+            if !renderer.backdrop().request().is_stand_in() {
+                return;
+            }
+            renderer.backdrop.fade_to(placement_for(self.hwnd));
+        }
+        self.refresh_backdrop();
     }
 
     /// Ghostex: Windows reported a new desktop wallpaper.
@@ -77,7 +100,7 @@ impl WindowsWindowInner {
                 return;
             };
             let request = renderer.backdrop().request();
-            if !request.blurred || !request.wallpaper || request.image.is_some() {
+            if !request.shown() || (request.wallpaper && request.image.is_some()) {
                 return;
             }
             renderer.backdrop_wallpaper_changed()
@@ -1102,11 +1125,13 @@ impl PlatformWindow for WindowsWindow {
             // Ghostex: a frosted surface's blur is drawn by its blur windows, so the surface
             // itself stays clear; any other blurred window blurs its whole rectangle.
             WindowBackgroundAppearance::Blurred => {
-                if self
-                    .state
-                    .frosted_backdrops
-                    .set(hwnd, None, true, self.state.scale_factor.get())
-                {
+                let region_blur = self.state.frosted_backdrops.set(
+                    hwnd,
+                    None,
+                    !draws_own_glass(),
+                    self.state.scale_factor.get(),
+                );
+                if region_blur {
                     clear_window_blur(hwnd);
                 } else {
                     set_whole_window_blur(hwnd, self.state.behind_window_blur.get());
@@ -1127,8 +1152,10 @@ impl PlatformWindow for WindowsWindow {
                 .frosted_backdrops
                 .set(hwnd, None, false, self.state.scale_factor.get());
         }
+        let stand_in = draws_own_glass() && self.state.behind_window_blur.get().blurs();
         self.update_backdrop(|request| {
             request.blurred = background_appearance == WindowBackgroundAppearance::Blurred;
+            request.stand_in = stand_in;
         });
     }
 
@@ -1181,10 +1208,12 @@ impl PlatformWindow for WindowsWindow {
         let hwnd = self.0.hwnd;
         let scale = self.state.scale_factor.get();
         if self.state.background_appearance.get() == WindowBackgroundAppearance::Blurred {
-            let backdrops =
-                self.state
-                    .frosted_backdrops
-                    .set(hwnd, Some(region.clone()), true, scale);
+            let backdrops = self.state.frosted_backdrops.set(
+                hwnd,
+                Some(region.clone()),
+                !draws_own_glass(),
+                scale,
+            );
             if backdrops {
                 clear_window_blur(hwnd);
             } else {
@@ -1839,6 +1868,55 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
+/// Ghostex: the window the user is dragging and the windows whose stand-in kept its picture since.
+struct Drag {
+    window: HWND,
+    held: Vec<HWND>,
+}
+
+thread_local! {
+    static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+}
+
+/// Ghostex: the user began to drag or resize `window`.
+pub(crate) fn begin_drag(window: HWND) {
+    DRAG.with_borrow_mut(|drag| {
+        let held = drag.take().map(|drag| drag.held).unwrap_or_default();
+        *drag = Some(Drag { window, held });
+    });
+}
+
+/// Ghostex: the user let go; every stand-in that kept its picture fades to where it is now.
+pub(crate) fn end_drag() {
+    let Some(drag) = DRAG.take() else {
+        return;
+    };
+    for hwnd in drag.held {
+        if let Some(window) = window_from_hwnd(hwnd) {
+            window.settle_stand_in();
+        }
+    }
+}
+
+/// Ghostex: whether `hwnd`'s stand-in keeps its picture because a window is being dragged, its own
+/// or another: the app moves the windows that belong to a dragged window along with it, and
+/// drawing those at every step would slow the drag just as much.
+fn held_still(hwnd: HWND) -> bool {
+    DRAG.with_borrow_mut(|drag| {
+        let Some(drag) = drag.as_mut() else {
+            return false;
+        };
+        // A window closed during its drag may never report the end of it.
+        if !unsafe { IsWindow(Some(drag.window)) }.as_bool() {
+            return false;
+        }
+        if !drag.held.contains(&hwnd) {
+            drag.held.push(hwnd);
+        }
+        true
+    })
+}
+
 pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
     if hwnd.is_invalid() {
         return None;
@@ -1975,8 +2053,13 @@ fn initial_bounds_for_display(
 /// blur. Drawing a radius ourselves would need the screen behind the window captured with the
 /// window left out, which only WDA_EXCLUDEFROMCAPTURE allows, and that hides Ghostex from every
 /// screenshot and screen share.
+///
+/// On Windows 10 neither is used: the window draws its own glass (`draws_own_glass`).
 fn set_whole_window_blur(hwnd: HWND, blur: BehindWindowBlur) {
     match blur {
+        BehindWindowBlur::System | BehindWindowBlur::Plain if draws_own_glass() => {
+            set_window_composition_attribute(hwnd, None, 0);
+        }
         BehindWindowBlur::System if system_backdrop_available() => {
             set_window_composition_attribute(hwnd, None, 0);
             dwm_set_window_composition_attribute(hwnd, 3);
@@ -2014,9 +2097,37 @@ fn clear_window_blur(hwnd: HWND) {
 
 /// Whether DWMWA_SYSTEMBACKDROP_TYPE is available (Windows 11 22H2, build 22621, or later).
 fn system_backdrop_available() -> bool {
-    let mut version = unsafe { std::mem::zeroed() };
-    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
-    status.is_ok() && version.dwBuildNumber >= 22621
+    windows_build().is_some_and(|build| build >= 22621)
+}
+
+/// Ghostex: whether blurred windows draw their own glass, a blurred copy of the desktop wallpaper
+/// (`BackdropRequest::stand_in`), instead of asking Windows to blur what is behind them: on
+/// Windows 10.
+///
+/// CDXC:Theming 2027-01-01 DECISION:
+/// User, of windows that lag behind the mouse while they are dragged on Windows 10 (Ghostex
+/// #3191): "can we fix this somehow? make it use fake transparency and not lag anymore?" The only
+/// blur Windows 10 has for a whole window is the acrylic accent, and since version 1903 it makes
+/// Windows itself play a window's moves back late, worse the faster the mouse reports; other apps
+/// with that accent have the same reports. Every blurred window there, menus and tooltips
+/// included, therefore shows the blurred wallpaper of its monitor, laid out where the desktop has
+/// it, and holds it still during a drag. `BehindWindowBlur::Off` stays clear. Windows 11 keeps its
+/// own blur.
+pub fn draws_own_glass() -> bool {
+    windows_build().is_some_and(|build| build < WINDOWS_11_BUILD)
+}
+
+/// The first Windows 11 build.
+const WINDOWS_11_BUILD: u32 = 22000;
+
+/// The build of the running Windows, read once.
+fn windows_build() -> Option<u32> {
+    static BUILD: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        let mut version = unsafe { std::mem::zeroed() };
+        let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+        status.is_ok().then_some(version.dwBuildNumber)
+    });
+    *BUILD
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {

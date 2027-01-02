@@ -13,7 +13,7 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     slice,
     sync::{
@@ -36,8 +36,8 @@ use windows::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Dxgi::{Common::*, *},
             Gdi::{
-                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-                MonitorFromWindow,
+                COLOR_BACKGROUND, ClientToScreen, GetMonitorInfoW, GetSysColor,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
             },
         },
         System::{
@@ -124,6 +124,9 @@ struct BackdropUniforms {
 pub(crate) struct BackdropRequest {
     pub(crate) blurred: bool,
     pub(crate) wallpaper: bool,
+    /// Without `wallpaper`, the blurred desktop wallpaper stands in for the blur Windows would
+    /// draw behind the window (`draws_own_glass` in window.rs).
+    pub(crate) stand_in: bool,
     pub(crate) image: Option<PathBuf>,
     pub(crate) follows_screen: bool,
     pub(crate) cover: Option<Bounds<Pixels>>,
@@ -134,8 +137,37 @@ pub(crate) struct BackdropRequest {
 }
 
 impl BackdropRequest {
+    /// Whether the window has a backdrop of its own.
+    pub(crate) fn shown(&self) -> bool {
+        self.blurred && (self.wallpaper || self.stand_in)
+    }
+
+    /// Whether that backdrop only stands in for Windows' blur, which has one fixed strength and
+    /// stays still against the screen, whatever the app asked of its pictures.
+    pub(crate) fn is_stand_in(&self) -> bool {
+        self.shown() && !self.wallpaper
+    }
+
     fn picture_blur_radius(&self) -> f32 {
-        self.blur_radius.unwrap_or(PICTURE_BLUR_RADIUS)
+        self.blur_radius
+            .filter(|_| !self.is_stand_in())
+            .unwrap_or(PICTURE_BLUR_RADIUS)
+    }
+
+    fn follows_screen(&self) -> bool {
+        self.follows_screen || self.is_stand_in()
+    }
+
+    /// The live style it shows, if this platform draws it.
+    fn live_style(&self) -> Option<&LiveBackground> {
+        self.live
+            .as_ref()
+            .filter(|live| self.wallpaper && draws_style(&live.style))
+    }
+
+    /// The app's own picture, if it shows one.
+    fn own_picture(&self) -> Option<&Path> {
+        self.image.as_deref().filter(|_| self.wallpaper)
     }
 }
 
@@ -245,15 +277,19 @@ impl Backdrop {
         &self.request
     }
 
+    /// Whether the window only changed its position, to another monitor too, since its backdrop was
+    /// laid out.
+    pub(crate) fn only_moved_to(&self, placement: Option<BackdropPlacement>) -> bool {
+        match (self.placement, placement) {
+            (Some(old), Some(new)) => old.client_size == new.client_size && old.scale == new.scale,
+            _ => false,
+        }
+    }
+
     /// Whether this backdrop shows (or is about to show) something of its own.
     pub(crate) fn is_active(&self) -> bool {
-        self.request.blurred
-            && self.request.wallpaper
-            && (self
-                .request
-                .live
-                .as_ref()
-                .is_some_and(|live| draws_style(&live.style))
+        self.request.shown()
+            && (self.request.live_style().is_some()
                 || self.loading.is_some()
                 || self.reading_wallpaper.is_some()
                 || matches!(self.content, Some(Content::Picture { .. })))
@@ -316,12 +352,12 @@ impl Backdrop {
 
     fn resolve(&mut self) {
         let request = &self.request;
-        if !request.blurred || !request.wallpaper {
+        if !request.shown() {
             self.set_content(None);
             self.loading = None;
             return;
         }
-        if let Some(live) = request.live.clone().filter(|live| draws_style(&live.style)) {
+        if let Some(live) = request.live_style().cloned() {
             self.loading = None;
             self.set_content(Some(Content::Live(live)));
             return;
@@ -329,13 +365,14 @@ impl Backdrop {
         let Some(placement) = self.placement else {
             return;
         };
-        let picture = match request.image.as_deref() {
+        let picture = match request.own_picture() {
             Some(image) => Some((image.to_path_buf(), PictureLayout::Cover, [0, 0, 0])),
             None => match cached_wallpaper(placement.monitor) {
                 Some(wallpaper) => wallpaper,
                 None => {
                     // Keeps what is on screen until the worker has read it.
                     self.read_wallpaper(placement.monitor);
+                    self.fill_empty_stand_in();
                     return;
                 }
             },
@@ -351,7 +388,7 @@ impl Backdrop {
         }) else {
             // A picture that cannot be read leaves the system's live blur, as on macOS.
             self.loading = None;
-            self.set_content(None);
+            self.set_content(self.without_picture());
             return;
         };
         if let Some(Content::Picture { key, .. }) = &self.content
@@ -377,6 +414,7 @@ impl Backdrop {
         }
         let slot: PictureSlot = Arc::new(Mutex::new(None));
         self.loading = Some((source.key.clone(), slot.clone()));
+        self.fill_empty_stand_in();
         std::thread::spawn(move || {
             let picture = blur_picture(&source).log_err().map(Arc::new);
             if let Some(picture) = &picture
@@ -452,7 +490,41 @@ impl Backdrop {
         };
         let key = key.clone();
         self.loading = None;
-        self.set_content(picture.map(|picture| Content::Picture { key, picture }));
+        let content = match picture {
+            Some(picture) => Some(Content::Picture { key, picture }),
+            None => self.without_picture(),
+        };
+        self.set_content(content);
+    }
+
+    /// What shows without a picture: nothing, which leaves Windows' own blur, or the desktop's
+    /// colour where Windows is not asked for one (`stand_in`), so the window never turns clear.
+    fn without_picture(&self) -> Option<Content> {
+        if !self.request.stand_in {
+            return None;
+        }
+        let color = unsafe { GetSysColor(COLOR_BACKGROUND) };
+        let rgba = vec![
+            (color & 0xff) as u8,
+            ((color >> 8) & 0xff) as u8,
+            ((color >> 16) & 0xff) as u8,
+            255,
+        ];
+        Some(Content::Picture {
+            key: format!("desktop colour {color:06x}"),
+            picture: Arc::new(BlurredPicture {
+                width: 1,
+                height: 1,
+                rgba,
+            }),
+        })
+    }
+
+    /// Gives a stand-in the desktop's colour until its first picture is ready.
+    fn fill_empty_stand_in(&mut self) {
+        if self.content.is_none() {
+            self.set_content(self.without_picture());
+        }
     }
 
     fn set_content(&mut self, content: Option<Content>) {
@@ -468,21 +540,32 @@ impl Backdrop {
             }
             _ => true,
         };
-        if changes
-            && self.content.is_some()
-            && content.is_some()
-            && !reduce_motion()
-            && let Some(gpu) = self.gpu.as_mut()
-            && let Some(display) = gpu.display.take()
-        {
-            // Whatever is on screen now, a fade in progress included, is where this one starts.
-            gpu.fading_from = Some(display);
-            self.fade_started = Some(Instant::now());
+        if changes && self.content.is_some() && content.is_some() {
+            self.start_fade();
         }
         // A speed or battery-rule change is taken as is: it changes how the clock runs, not what
         // is drawn.
         self.content = content;
         self.dirty = true;
+    }
+
+    /// Fades from what is on screen now, a fade in progress included, to what is drawn next.
+    fn start_fade(&mut self) {
+        if !reduce_motion()
+            && let Some(gpu) = self.gpu.as_mut()
+            && let Some(display) = gpu.display.take()
+        {
+            gpu.fading_from = Some(display);
+            self.fade_started = Some(Instant::now());
+        }
+    }
+
+    /// Fades a stand-in that kept its picture during a drag to the part of the wallpaper behind
+    /// the place it was dropped at.
+    pub(crate) fn fade_to(&mut self, placement: Option<BackdropPlacement>) {
+        if self.content.is_some() && self.placement != placement {
+            self.start_fade();
+        }
     }
 
     /// One tick of the shared timer: picks up loaded pictures and redraws a moving or fading
@@ -511,7 +594,7 @@ impl Backdrop {
         composition: Option<&DirectComposition>,
         phase: f64,
     ) {
-        if self.content.is_none() || !self.request.blurred || !self.request.wallpaper {
+        if self.content.is_none() || !self.request.shown() {
             if let (Some(gpu), Some(composition)) = (self.gpu.take(), composition) {
                 composition.remove_backdrop(&gpu.visual).log_err();
             }
@@ -673,20 +756,6 @@ impl BackdropGpu {
             device.CreateVertexShader(&vertex_bytes, None, Some(&mut shader))?;
             shader.context("vertex shader")?
         };
-        let mut pixel = HashMap::new();
-        for entry in LIVE_STYLES
-            .iter()
-            .map(|style| style_entry(style))
-            .chain(["backdrop_picture", "backdrop_composite"])
-        {
-            let bytes = shader_bytes(entry, "ps_4_0")?;
-            let shader = unsafe {
-                let mut shader = None;
-                device.CreatePixelShader(&bytes, None, Some(&mut shader))?;
-                shader.context("pixel shader")?
-            };
-            pixel.insert(entry, shader);
-        }
         let uniforms = unsafe {
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<BackdropUniforms>() as u32,
@@ -727,10 +796,27 @@ impl BackdropGpu {
             fading_from: None,
             picture: None,
             vertex,
-            pixel,
+            pixel: HashMap::new(),
             uniforms,
             sampler,
         })
+    }
+
+    /// The pixel shader named `entry`, made the first time this window draws with it: a menu that
+    /// shows only the wallpaper doesn't wait for the live styles' shaders.
+    fn pixel_shader(&mut self, entry: &'static str) -> Result<ID3D11PixelShader> {
+        if let Some(shader) = self.pixel.get(entry) {
+            return Ok(shader.clone());
+        }
+        let bytes = shader_bytes(entry, "ps_4_0")?;
+        let shader = unsafe {
+            let device = self.uniforms.GetDevice()?;
+            let mut shader = None;
+            device.CreatePixelShader(&bytes, None, Some(&mut shader))?;
+            shader.context("pixel shader")?
+        };
+        self.pixel.insert(entry, shader.clone());
+        Ok(shader)
     }
 
     /// Sizes the swap chain to the backdrop and scales the visual up to the window.
@@ -833,14 +919,14 @@ impl BackdropGpu {
     }
 
     fn draw_pass(
-        &self,
+        &mut self,
         context: &ID3D11DeviceContext,
         entry: &'static str,
         uniforms: &BackdropUniforms,
         target: &RenderTexture,
         textures: &[Option<ID3D11ShaderResourceView>],
     ) -> Result<()> {
-        let pixel = self.pixel.get(entry).context("backdrop pixel shader")?;
+        let pixel = self.pixel_shader(entry)?;
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(
@@ -872,7 +958,7 @@ impl BackdropGpu {
             context.OMSetBlendState(None, None, 0xFFFFFFFF);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
-            context.PSSetShader(pixel, None);
+            context.PSSetShader(&pixel, None);
             context.PSSetConstantBuffers(0, Some(slice::from_ref(&Some(self.uniforms.clone()))));
             context.PSSetSamplers(0, Some(slice::from_ref(&Some(self.sampler.clone()))));
             if !textures.is_empty() {
@@ -1059,7 +1145,7 @@ fn picture_rect(
     placement: &BackdropPlacement,
     picture: (f32, f32),
 ) -> (f32, f32, f32, f32) {
-    if request.follows_screen {
+    if request.follows_screen() {
         let (width, height) = placement.monitor_size();
         return (
             (placement.monitor.0 - placement.client_origin.0) as f32,
@@ -1199,9 +1285,25 @@ fn desktop_wallpaper(monitor: Monitor) -> Option<Wallpaper> {
         if read.is_ok() && current[0] == 0 {
             return None;
         }
-        let wallpaper: IDesktopWallpaper =
-            CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).log_err()?;
-        let count = wallpaper.GetMonitorDevicePathCount().log_err()?;
+        let explorer = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).and_then(
+            |wallpaper: IDesktopWallpaper| {
+                let count = wallpaper.GetMonitorDevicePathCount()?;
+                Ok((wallpaper, count))
+            },
+        );
+        let (wallpaper, count) = match explorer {
+            Ok(explorer) => explorer,
+            Err(error) => {
+                // Explorer isn't there or doesn't answer this user: the setting names the picture
+                // too, only not per monitor and without its placement.
+                log::warn!("reading the desktop wallpaper from Explorer failed: {error}");
+                let length = current.iter().position(|unit| *unit == 0)?;
+                let path = read
+                    .ok()
+                    .map(|_| String::from_utf16_lossy(&current[..length]))?;
+                return Some((PathBuf::from(path), PictureLayout::Cover, [0, 0, 0]));
+            }
+        };
         let mut path = None;
         for index in 0..count {
             let Ok(monitor_id) = wallpaper.GetMonitorDevicePathAt(index) else {
